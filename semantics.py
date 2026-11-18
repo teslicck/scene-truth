@@ -49,7 +49,7 @@ RELATIONS = [
 ]
 REL_NAMES = [r[0] for r in RELATIONS]
 POSITIONS = REL_NAMES + ["leftmost", "rightmost", "topmost", "bottommost"]
-OPS = ["unknown", "exists", "exact", "ge", "le", "more", "fewer", "equal"]
+OPS = ["unknown", "exists", "exact", "ge", "le", "more", "fewer", "equal", "binding"]
 
 
 def clean(s):
@@ -99,6 +99,11 @@ def parse(sentence):
     text = re.sub(r" (?:exists|exist|is present|are present|is visible|are visible)$", "", text)
     text = re.sub(r"^at least a single ", "at least one ", text)
     text = re.sub(r"^not a single ", "no ", text)
+    binding = re.fullmatch(r"((?:a|an) .+?) and ((?:a|an|another) .+)", text)
+    if binding:
+        left, right = map(attributes, binding.groups())
+        if left is not None and right is not None:
+            return packed("binding", 2, left, right)
     extreme = re.fullmatch(
         r"(?:the )?(leftmost|rightmost|topmost|bottommost) (?:object|shape|thing|figure) (?:is|has) (.+)",
         text,

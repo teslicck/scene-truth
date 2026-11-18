@@ -8,6 +8,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from semantics import clean, encode, structure
+from slots import cache_features
 from vision import extract
 
 
@@ -70,7 +71,7 @@ def training_vocabulary(texts):
 
 
 class Split:
-    def __init__(self, frame, name, columns, files, vocab, types, device):
+    def __init__(self, frame, name, columns, files, vocab, types, device, encoder):
         captions = frame[columns["caption"]]
         if captions.isna().any() or frame[columns["image"]].isna().any():
             raise ValueError(f"Missing image or caption in {name}")
@@ -98,6 +99,7 @@ class Split:
         cache_bytes = objs.nbytes + grids.nbytes
         if device.type == "cuda" and cache_bytes < torch.cuda.mem_get_info()[0] * 0.3:
             self.objects, self.grid = self.objects.to(device), self.grid.to(device)
+        self.maps, self.pixels = cache_features(self.paths, encoder, device, name)
         self.tokens = pad_sequence(
             [torch.tensor([vocab.get(w, 1) for w in clean(s).split()] or [1]) for s in captions],
             batch_first=True,
@@ -107,7 +109,10 @@ class Split:
         self.program = torch.tensor([encode(s) for s in captions], device=device)
         self.covered = (self.program[:, 0] != 0).cpu().numpy()
         self.y = None
-        self.groups = []
+        groups = [[] for _ in self.paths]
+        for row, path in enumerate(paths):
+            groups[index[path]].append(row)
+        self.groups = groups
         if name != "test":
             labels = frame[columns["label"]].to_numpy(dtype=np.float32)
             if set(np.unique(labels)) != {0, 1}:
@@ -118,35 +123,30 @@ class Split:
                 pair_labels[(path, clean(text))].add(int(label))
             self.duplicate_pairs = len(labels) - len(pair_labels)
             self.contradictory_pairs = sum(len(values) > 1 for values in pair_labels.values())
-        if name == "train":
-            # Keep same-image/type questions together for the optional supervised ranking loss.
-            groups = defaultdict(list)
-            for i, (p, t) in enumerate(zip(paths, frame[columns["type"]])):
-                groups[(p, t)].append(i)
-            self.groups = list(groups.values())
         print(
             f"{name}: {len(frame)} rows / {len(self.paths)} images; grammar {self.covered.mean():.1%}",
             flush=True,
         )
 
-    def batches(self, batch, rng=None):
-        if rng is None:
-            ids = np.arange(len(self.frame))
-        else:
-            ids = np.concatenate(
-                [rng.permutation(self.groups[i]) for i in rng.permutation(len(self.groups))]
-            )
-        for start in range(0, len(ids), batch):
-            yield torch.as_tensor(ids[start : start + batch], device=self.scenes.device)
+    def batches(self, scenes_per_batch, rng=None):
+        order = range(len(self.groups)) if rng is None else rng.permutation(len(self.groups))
+        for start in range(0, len(order), scenes_per_batch):
+            ids = [row for scene in order[start : start + scenes_per_batch] for row in self.groups[scene]]
+            yield torch.as_tensor(ids, device=self.scenes.device)
 
     def inputs(self, indices, swap=False):
         scene = self.scenes[indices]
         if swap:
             scene = self.swapped_scenes[scene]
-        source = scene.to(self.objects.device)
+        unique, lookup = torch.unique(scene, return_inverse=True)
+        source = unique.to(self.objects.device)
+        feature_source = unique.to(self.maps.device)
         return (
             self.objects[source].to(scene.device),
             self.grid[source].to(scene.device),
+            self.maps[feature_source].to(scene.device),
+            self.pixels[feature_source].to(scene.device),
+            lookup,
             self.tokens[indices],
             self.types[indices],
             self.program[indices],

@@ -40,6 +40,21 @@ def difference_probability(first_only, second_only, kind):
     )
 
 
+def distinct_binding_probability(first, second, both):
+    empty = torch.ones_like(first[:, 0])
+    only_first, only_second, single_both, success = (torch.zeros_like(empty) for _ in range(4))
+    for match_first, match_second, match_both in zip(first.unbind(1), second.unbind(1), both.unbind(1)):
+        miss = (1 - match_first - match_second + match_both).clamp_min(0)
+        success = (
+            success + only_first * match_second + only_second * match_first + single_both * (1 - miss)
+        )
+        only_first = only_first * (1 - match_second) + empty * (match_first - match_both)
+        only_second = only_second * (1 - match_first) + empty * (match_second - match_both)
+        single_both = single_both * miss + empty * match_both
+        empty = empty * miss
+    return success
+
+
 class Grounder(nn.Module):
     def __init__(self, vocab_size, types, width=80):
         super().__init__()
@@ -87,14 +102,14 @@ class Grounder(nn.Module):
             score = score * torch.where(chosen.sum(1, keepdim=True) == 0, 1.0, factor)
         return score
 
-    def execute(self, raw, features, valid, program):
+    def execute(self, raw, features, valid, program, existence=None):
         op, k, rel, pos = program[:, :4].unbind(1)
         a, b = program[:, 5:].float().chunk(2, 1)
         raw_logits = self.concepts(features)
         prior = raw[:, :, GEOMETRY_DIM : GEOMETRY_DIM + len(COLORS)]
         logits = raw_logits + F.pad(2 * prior, (0, len(CONCEPTS) - len(COLORS)))
         probs = torch.cat([p.softmax(-1) for p in logits.split(self.group_sizes, -1)], -1)
-        exists = self.present(features).squeeze(-1).sigmoid() * valid
+        exists = (self.present(features).squeeze(-1).sigmoid() if existence is None else existence) * valid
         match_a, match_b = self.membership(probs, a), self.membership(probs, b)
         first, second = exists * match_a, exists * match_b
         loc = raw[:, :, :6]
@@ -145,8 +160,17 @@ class Grounder(nn.Module):
         )
         both = torch.minimum(torch.minimum(first, second), exists * self.membership(probs, union))
         both = both.masked_fill(incompatible[:, None], 0)
-        comparison = difference_probability(first - both, second - both, op)
-        answer = torch.where(op >= OPS.index("more"), comparison, answer)
+        comparison_rows = torch.where((op >= OPS.index("more")) & (op <= OPS.index("equal")))[0]
+        if comparison_rows.numel():
+            joint = both[comparison_rows]
+            comparison = difference_probability(
+                first[comparison_rows] - joint, second[comparison_rows] - joint, op[comparison_rows]
+            )
+            answer = answer.index_copy(0, comparison_rows, comparison)
+        binding_rows = torch.where(op == OPS.index("binding"))[0]
+        if binding_rows.numel():
+            binding = distinct_binding_probability(first[binding_rows], second[binding_rows], both[binding_rows])
+            answer = answer.index_copy(0, binding_rows, binding)
         evidence = []
         for weights in (first, second):
             total = weights.sum(1)
@@ -179,8 +203,9 @@ class Grounder(nn.Module):
 
     def forward(self, objects, grid, tokens, types, program):
         valid = objects[:, :, 5] > 0
-        features = self.obj(objects)
-        image_grid = self.grid(grid)
+        return self.score(objects, self.obj(objects), valid, self.grid(grid), tokens, types, program)
+
+    def score(self, objects, features, valid, image_grid, tokens, types, program, existence=None):
         if self.training:
             types = types.masked_fill(torch.rand(types.shape, device=types.device) < 0.08, 0)
         words = tokens != 0
@@ -204,9 +229,9 @@ class Grounder(nn.Module):
         a, b = self.read(q).chunk(2, 1)
         reference, nref = self.attend(features, a, valid)
         target, nobj = self.attend(features, b + self.refine(torch.cat([q, reference], 1)), valid)
-        all_grid = torch.ones_like(grid[:, :, 0], dtype=torch.bool)
+        all_grid = torch.ones_like(image_grid[:, :, 0], dtype=torch.bool)
         dense, ngrid = self.attend(image_grid, b, all_grid)
-        logic, evidence = self.execute(objects, features, valid, program)
+        logic, evidence = self.execute(objects, features, valid, program, existence)
         direct = self.answer(
             torch.cat(
                 [

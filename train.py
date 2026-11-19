@@ -1,4 +1,4 @@
-"""Experiment 005. Compare a slot model, a high-resolution region CNN and their ensemble."""
+"""Experiment 006. Compare ConvNeXt-Tiny slots, a region CNN and their ensemble."""
 
 from time import perf_counter
 
@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import platform
 import random
+import shutil
+import tempfile
 import uuid
 
 import numpy as np
@@ -21,6 +23,7 @@ import sklearn
 from scipy.special import expit, logit
 from sklearn.metrics import roc_auc_score, accuracy_score, log_loss
 import torch
+import torchvision
 from torch.nn import functional as F
 
 from counter import CountCache, combine, counter_predictions, fit_counter, inspect_disagreements
@@ -29,7 +32,7 @@ from scene_data import ImageFiles, Split, find_root, schema, training_vocabulary
 from slots import FREE_SLOTS, SLOT_STEPS, SlotGrounder, image_encoder
 from vision import SIZE, MAX_OBJECTS
 
-EXP = "005-slot-crop-ensemble"
+EXP = "006-convnext-tiny-crop-ensemble"
 SEED, SCENES_PER_BATCH, LR = 42, 32, 0.0008
 PATCH_SEED = 137
 MAX_EPOCHS = int(os.environ.get("SCENE_EPOCHS", "42"))
@@ -156,6 +159,26 @@ def ensemble_predict(winner, model, counter, active, crop_model, data, columns, 
     return crop if winner == "crop" else blend(slot, crop)
 
 
+def write_submission(ids, predictions, out, output_dir):
+    scores = np.asarray(predictions, dtype=np.float64)
+    if ids.isna().any() or not ids.is_unique or scores.shape != (len(ids),):
+        raise ValueError("Submission must contain one score per test sample ID")
+    if not np.isfinite(scores).all() or np.any((scores < 0) | (scores > 1)):
+        raise ValueError("Submission scores must be finite probabilities")
+    run_file = out / "final_submission.csv"
+    pd.DataFrame({"id": ids, "label": scores}).to_csv(run_file, index=False)
+    destination = output_dir / "submission.csv"
+    with tempfile.NamedTemporaryFile(dir=output_dir, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        shutil.copyfile(run_file, temporary)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(f"Kaggle submission: {destination} ({len(scores)} rows)", flush=True)
+    return dict(file=str(destination), run_file=run_file.name, rows=len(scores))
+
+
 def main():
     if MAX_EPOCHS < 1:
         raise ValueError("SCENE_EPOCHS must be positive")
@@ -187,7 +210,7 @@ def main():
         experiment=EXP,
         code_commit=os.environ.get("EXPERIMENT_COMMIT"),
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
-        architecture="004 slot and count model + independent RGB/silhouette region CNN with object self-attention",
+        architecture="Frozen ConvNeXt-Tiny stages 2/3, object slots and count specialist + independent RGB/silhouette region CNN",
         fit_split="train",
         selection="Highest validation AUC among slot pipeline, crop CNN, and equal-weight mean of their logits. Prefer slots on exact tie.",
         scenes_per_batch=SCENES_PER_BATCH,
@@ -199,7 +222,7 @@ def main():
         max_regions=MAX_OBJECTS,
         free_object_slots=FREE_SLOTS,
         slot_iterations=SLOT_STEPS,
-        backbone_weights="local state dict" if os.environ.get("SCENE_RESNET_WEIGHTS") else "ResNet34_Weights.IMAGENET1K_V1",
+        backbone_weights="local state dict" if os.environ.get("SCENE_CONVNEXT_WEIGHTS") else "ConvNeXt_Tiny_Weights.IMAGENET1K_V1",
         validation_file=val_file.name,
         columns=columns,
         train_data=tr.summary(columns, True),
@@ -210,6 +233,7 @@ def main():
         versions=dict(
             python=platform.python_version(),
             torch=str(torch.__version__),
+            torchvision=str(torchvision.__version__),
             numpy=np.__version__,
             pandas=pd.__version__,
             sklearn=sklearn.__version__,
@@ -285,11 +309,8 @@ def main():
     test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
     te = Split(test, "test", columns, files, vocab, types, device, encoder)
     pred = ensemble_predict(winner, model, counter, active, crop_model, te, columns)
-    if not np.isfinite(pred).all():
-        raise ValueError("Non-finite submission scores")
-    if not test.id.is_unique or test.id.isna().any() or len(pred) != len(test):
-        raise ValueError("Invalid test IDs or submission size")
-    pd.DataFrame({"id": test.id, "label": pred}).to_csv(out / "final_submission.csv", index=False)
+    kaggle_working = Path("/kaggle/working")
+    report["submission"] = write_submission(test.id, pred, out, kaggle_working if kaggle_working.is_dir() else out)
     elapsed = perf_counter() - START
     report.update(
         runtime_seconds=round(elapsed, 2),

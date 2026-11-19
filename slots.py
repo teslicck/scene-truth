@@ -14,22 +14,21 @@ from vision import COLORS, GEOMETRY_DIM, GRID, MAX_OBJECTS, SIZE
 
 
 FEATURE_SIDE = SIZE // 8
-FEATURE_CHANNELS = 128 + 256
+FEATURE_CHANNELS = 192 + 384
 FREE_SLOTS = 4
 SLOT_STEPS = 3
 
 
 def image_encoder(device):
-    from torchvision.models import ResNet34_Weights, resnet34
+    from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
-    weights = os.environ.get("SCENE_RESNET_WEIGHTS")
+    weights = os.environ.get("SCENE_CONVNEXT_WEIGHTS")
     if weights:
-        model = resnet34(weights=None)
+        model = convnext_tiny(weights=None)
         model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
     else:
-        model = resnet34(weights=ResNet34_Weights.IMAGENET1K_V1, progress=True)
-    stem = nn.Sequential(model.conv1, model.bn1, model.relu, model.maxpool, model.layer1, model.layer2)
-    return nn.ModuleList([stem, model.layer3]).eval().requires_grad_(False).to(device)
+        model = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1, progress=True)
+    return nn.ModuleList([model.features[:4], model.features[4:6]]).eval().requires_grad_(False).to(device)
 
 
 @torch.no_grad()
@@ -55,11 +54,11 @@ def cache_features(paths, encoder, device, name):
             deep = encoder[1](shallow)
         deep = F.interpolate(deep.float(), shallow.shape[-2:], mode="bilinear", align_corners=False)
         end = start + len(images)
-        features[start:end, :128].copy_(shallow)
-        features[start:end, 128:].copy_(deep)
+        features[start:end, :shallow.size(1)].copy_(shallow)
+        features[start:end, shallow.size(1):].copy_(deep)
         pixels[start:end].copy_(F.avg_pool2d(rgb, 8))
         if start == 0 or end // 1000 != start // 1000:
-            print(f"{name}: cached ResNet features {end}/{len(paths)}", flush=True)
+            print(f"{name}: cached ConvNeXt-Tiny features {end}/{len(paths)}", flush=True)
     return features, pixels
 
 

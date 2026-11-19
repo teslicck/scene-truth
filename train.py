@@ -1,4 +1,4 @@
-"""Experiment 003b. The existing Kaggle notebook calls this file directly."""
+"""Experiment 004. Train the 003b baseline, then fit a frozen-slot count specialist."""
 
 from time import perf_counter
 
@@ -22,11 +22,12 @@ from sklearn.metrics import roc_auc_score, accuracy_score, log_loss
 import torch
 from torch.nn import functional as F
 
+from counter import CountCache, combine, counter_predictions, fit_counter, inspect_disagreements
 from scene_data import ImageFiles, Split, find_root, schema, training_vocabulary
 from slots import FREE_SLOTS, SLOT_STEPS, SlotGrounder, image_encoder
 from vision import SIZE, MAX_OBJECTS
 
-EXP = "003b-resnet34-slots"
+EXP = "004-count-distribution"
 SEED, SCENES_PER_BATCH, LR = 42, 32, 0.0008
 MAX_EPOCHS = int(os.environ.get("SCENE_EPOCHS", "42"))
 PATIENCE = 8
@@ -121,9 +122,9 @@ def main():
         experiment=EXP,
         code_commit=os.environ.get("EXPERIMENT_COMMIT"),
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
-        architecture="Frozen ImageNet ResNet-34 layers 2/3 + proposal-seeded Slot Attention + bidirectional GRU + differentiable caption executor with distinct-object binding",
+        architecture="003b ResNet-34 slot grounder plus a count-distribution specialist with mask overlap attention and joint train constraints",
         fit_split="train",
-        selection="maximum fused validation ROC-AUC; earliest exact tie",
+        selection="Select base and specialist checkpoints by validation ROC-AUC. Keep baseline on tie or regression.",
         scenes_per_batch=SCENES_PER_BATCH,
         seed=SEED,
         learning_rate=LR,
@@ -191,17 +192,36 @@ def main():
         if epoch - best_epoch >= PATIENCE:
             report["stop_reason"] = "validation patience"
             break
-        if perf_counter() - START + record["seconds"] > 37 * 60:
+        if perf_counter() - START + record["seconds"] > 32 * 60:
             report["stop_reason"] = "wall clock reserve for diagnostics and test inference"
             break
     model.load_state_dict(best)
     report.setdefault("stop_reason", "epoch limit")
     report["best_epoch"] = best_epoch
-    report["validation"] = metrics(yval, best_probs[:, 0])
+    counter, val_cache, count_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS), START + 42 * 60)
+    specialized = counter_predictions(counter, val_cache, val_cache.rows)
+    mix = combine(val_cache, specialized).double().sigmoid().cpu().numpy()
+    pure = specialized.double().sigmoid().cpu().numpy()
+    active = count_report["use_specialist"]
+    final_val = mix if active else best_probs[:, 0]
+    report["validation"] = metrics(yval, final_val)
+    report["baseline_validation"] = metrics(yval, best_probs[:, 0])
+    report["candidate_validation"] = metrics(yval, mix)
+    count_report["disagreements"] = inspect_disagreements(out, model, counter, va, val_cache, specialized, columns)
+    route = val_cache.route.cpu().numpy()
+    count_report["numeric_rows"] = {
+        name: metrics(yval[route], predictions[route])
+        for name, predictions in (("baseline", best_probs[:, 0]), ("specialist", pure), ("combined", mix))
+    }
+    report["count_specialist"] = count_report
     report["by_type"] = {}
     for name, ix in val.groupby(columns["type"]).indices.items():
+        numeric_ix = ix[route[ix]]
         report["by_type"][str(name)] = dict(
-            **metrics(yval[ix], best_probs[ix, 0]), grammar_coverage=float(va.covered[ix].mean())
+            **metrics(yval[ix], final_val[ix]), grammar_coverage=float(va.covered[ix].mean()),
+            baseline_auc=metrics(yval[ix], best_probs[ix, 0])["auc"],
+            candidate_auc=metrics(yval[ix], mix[ix])["auc"], numeric_rows=len(numeric_ix),
+            specialist_auc_on_numeric=metrics(yval[numeric_ix], pure[numeric_ix])["auc"],
         )
     report["validation_diagnostics"] = dict(
         neural_branch=metrics(yval, best_probs[:, 2]),
@@ -209,20 +229,28 @@ def main():
         fused_on_unparsed=metrics(yval[~va.covered], best_probs[~va.covered, 0]),
     )
     if len(va.paths) > 1:
-        report["validation_diagnostics"]["different_image"] = metrics(
-            yval, predict(model, va, swap=True)[:, 0]
-        )
+        swapped = CountCache(model, va, columns, swap=True)
+        swapped_scores = combine(swapped, counter_predictions(counter, swapped, swapped.rows)) if active else swapped.base
+        report["validation_diagnostics"]["different_image"] = metrics(yval, swapped_scores.double().sigmoid().cpu().numpy())
+        del swapped
     sample = np.sort(
         np.random.default_rng(SEED).choice(len(train), min(2048, len(train)), replace=False)
     )
     sample = torch.as_tensor(sample, device=device)
-    report["train_diagnostic"] = metrics(
+    report["baseline_train_diagnostic"] = metrics(
         tr.y[sample].cpu().numpy(), predict(model, tr, indices=sample)[:, 0]
     )
-    del tr, va
+    del tr, va, val_cache
     test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
     te = Split(test, "test", columns, files, vocab, types, device, encoder)
-    pred = predict(model, te)[:, 0]
+    if active:
+        test_cache = CountCache(model, te, columns)
+        test_logits = combine(test_cache, counter_predictions(counter, test_cache, test_cache.rows))
+        pred = test_logits.double().sigmoid().cpu().numpy()
+    else:
+        pred = predict(model, te)[:, 0]
+    if not np.isfinite(pred).all():
+        raise ValueError("Non-finite submission scores")
     if not test.id.is_unique or test.id.isna().any() or len(pred) != len(test):
         raise ValueError("Invalid test IDs or submission size")
     pd.DataFrame({"id": test.id, "label": pred}).to_csv(out / "final_submission.csv", index=False)

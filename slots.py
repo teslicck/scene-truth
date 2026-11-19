@@ -81,7 +81,7 @@ class SlotGrounder(Grounder):
         self.object_output = nn.Sequential(nn.Linear(2 * width + GEOMETRY_DIM, width), nn.LayerNorm(width), nn.GELU())
         self.render = nn.Linear(width, 9)
 
-    def scenes(self, proposals, grid, maps, pixels, reconstruct):
+    def scenes(self, proposals, grid, maps, pixels, reconstruct, return_masks=False):
         scene_count = maps.size(0)
         xy = self.xy.expand(scene_count, -1, -1)
         rgb = pixels.flatten(2).transpose(1, 2)
@@ -126,6 +126,8 @@ class SlotGrounder(Grounder):
         existence = (self.present(features).squeeze(-1) - free_penalty + mass_prior).sigmoid()
         valid_objects = valid[:, :-1]
         result = (raw, features, valid_objects, dense, existence)
+        if return_masks:
+            return result, masks[:, :-1]
         if not reconstruct:
             return result, None
 

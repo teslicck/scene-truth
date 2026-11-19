@@ -102,7 +102,7 @@ class Grounder(nn.Module):
             score = score * torch.where(chosen.sum(1, keepdim=True) == 0, 1.0, factor)
         return score
 
-    def execute(self, raw, features, valid, program, existence=None):
+    def execute(self, raw, features, valid, program, existence=None, count_details=False):
         op, k, rel, pos = program[:, :4].unbind(1)
         a, b = program[:, 5:].float().chunk(2, 1)
         raw_logits = self.concepts(features)
@@ -137,22 +137,22 @@ class Grounder(nn.Module):
         extreme = (1 - order.sigmoid() * distinct * exists[:, None, :]).prod(-1)
         inside = torch.where(pos[:, None] >= 7, extreme, inside)
         selected = torch.where(pos[:, None] > 0, selected * inside, selected)
-        answer = select_count(distribution(selected), op, k)
+        mass = distribution(selected)
         # For a definite reference, all counted targets share one uncertain anchor.
         # Marginalize after counting, so an uncertain anchor cannot become several objects.
         ix = torch.where((program[:, 4] != 0) & (rel > 0))[0]
         if ix.numel():
             slots = first.size(1)
             per_anchor = ((pair[ix] * distinct) * first[ix, :, None]).transpose(1, 2).reshape(-1, slots)
-            conditional = select_count(
-                distribution(per_anchor), op[ix].repeat_interleave(slots), k[ix].repeat_interleave(slots)
-            ).reshape(-1, slots)
+            conditional = distribution(per_anchor).reshape(-1, slots, slots + 1)
             weights = second[ix]
             no_anchor = (1 - weights).prod(1)
             zero_mass = F.pad(torch.ones_like(no_anchor[:, None]), (0, slots))
-            empty = select_count(zero_mass, op[ix], k[ix])
-            conditioned = (conditional * weights).sum(1) / weights.sum(1).clamp_min(1e-8)
-            answer = answer.index_copy(0, ix, (1 - no_anchor) * conditioned + no_anchor * empty)
+            conditioned = (conditional * weights[:, :, None]).sum(1) / weights.sum(1, keepdim=True).clamp_min(1e-8)
+            mass = mass.index_copy(0, ix, (1 - no_anchor[:, None]) * conditioned + no_anchor[:, None] * zero_mass)
+        if count_details:
+            return mass, torch.stack((first, second, selected), -1)
+        answer = select_count(mass, op, k)
         # Two intersecting descriptions can select the same object on both sides.
         union = torch.maximum(a, b)
         incompatible = torch.stack([part.sum(-1) > 1 for part in union.split(self.group_sizes, -1)]).any(

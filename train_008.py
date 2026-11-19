@@ -88,7 +88,7 @@ def objective(model, tr, ix, mirror=False):
     return loss, reconstruction.detach()
 
 
-def fit_member(model, tr, va, rng, name, deadline):
+def fit_member(model, tr, va, rng, name, deadline, max_epochs=MAX_EPOCHS):
     tune_backbone = isinstance(model, SlotGrounder)
     groups = model.parameters()
     if tune_backbone:
@@ -102,7 +102,7 @@ def fit_member(model, tr, va, rng, name, deadline):
     best_auc, best_epoch = -1.0, 0
     stop = "epoch limit"
     yval = va.y.cpu().numpy()
-    for epoch in range(1, MAX_EPOCHS + 1):
+    for epoch in range(1, max_epochs + 1):
         tick = perf_counter()
         model.train()
         losses, reconstructions = [], []

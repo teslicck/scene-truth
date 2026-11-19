@@ -72,12 +72,12 @@ def training_vocabulary(texts):
 
 
 class Split:
-    def __init__(self, frame, name, columns, files, vocab, types, device, encoder):
+    def __init__(self, frame, name, columns, files, vocab, types, device, encoder, mirror_eval=False):
         captions = frame[columns["caption"]]
         if captions.isna().any() or frame[columns["image"]].isna().any():
             raise ValueError(f"Missing image or caption in {name}")
         self.frame = frame
-        paths = [files.locate(str(v), name) for v in frame[columns["image"]]]
+        paths = [files.locate(str(v), "train" if name == "dev" else name) for v in frame[columns["image"]]]
         self.paths = list(dict.fromkeys(paths))
         if name == "val":
             order = np.random.default_rng(174).permutation(len(self.paths))
@@ -110,7 +110,7 @@ class Split:
         type_values = frame[columns["type"]] if columns["type"] in frame else [None] * len(frame)
         self.types = torch.tensor([types.get(v, 0) for v in type_values], device=device)
         self.program = torch.tensor([encode(s) for s in captions], device=device)
-        if name == "train":
+        if name == "train" or mirror_eval:
             mirrored = [mirror_caption(text) for text in captions]
             self.mirror_tokens = tokenize(mirrored)
             self.mirror_program = torch.tensor([encode(text) for text in mirrored], device=device)
@@ -139,6 +139,11 @@ class Split:
         self.banks.clear()
         for mirror in ([False, True] if self.name == "train" else [False]):
             self.banks.append(cache_features(self.paths, encoder, device, self.name, mirror, image_size))
+
+    def load_mirrored_view(self, encoder, device, image_size):
+        # Evaluation consumes one view at a time, including on the larger test split.
+        self.banks.clear()
+        self.banks.extend([None, cache_features(self.paths, encoder, device, self.name, True, image_size)])
 
     def batches(self, scenes_per_batch, rng=None):
         order = range(len(self.groups)) if rng is None else rng.permutation(len(self.groups))

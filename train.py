@@ -1,4 +1,4 @@
-"""Train scene hypotheses with frozen candidate CLIP features (010C) or the original 009 control."""
+"""Training entry point for the slot ensemble and scene-hypothesis experiments."""
 
 import os
 from time import perf_counter
@@ -204,9 +204,15 @@ def ranking_errors(y, p):
 
 
 def main():
-    variant = os.getenv("SCENE_EXPERIMENT", "010C").upper()
+    variant = os.getenv("SCENE_EXPERIMENT", "011").upper()
+    if variant == "011":
+        from train_011 import run
+        return run(START)
+    if variant == "008":
+        from train_008 import main as run_008
+        return run_008()
     if variant not in {"009", "010C"}:
-        raise ValueError("SCENE_EXPERIMENT must be 010C or 009")
+        raise ValueError("SCENE_EXPERIMENT must be 011, 010C, 009 or 008")
     experiment = "010c-clip-scene-hypotheses" if variant == "010C" else "009-scene-hypotheses"
     seed = int(os.getenv("SCENE_SEED", "42"))
     epochs = int(os.getenv("SCENE_EPOCHS", "36"))

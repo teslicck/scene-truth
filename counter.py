@@ -23,9 +23,9 @@ class CountCache:
     """Row-aligned frozen evidence. Images and captions are scored independently."""
 
     @torch.inference_mode()
-    def __init__(self, base, data, columns, fit=False, swap=False):
+    def __init__(self, base, data, columns, fit=False, swap=False, dense_maps=False, mirror=False):
         base.eval()
-        program = data.program
+        program = data.mirror_program if mirror else data.program
         device = program.device
         self.program = program
         self.scene = data.swapped_scenes[data.scenes] if swap else data.scenes
@@ -40,10 +40,16 @@ class CountCache:
         self.eligible = quantified | (program[:, 0] == OPS.index("exists"))
         self.rows = torch.where(self.eligible if fit else self.route)[0]
         for indices in data.batches(32):
-            proposals, grid, maps, pixels, lookup, words, types, questions = data.inputs(indices, swap=swap)
-            scene_values, masks = base.scenes(proposals, grid, maps, pixels, False, return_masks=True)
+            proposals, grid, maps, pixels, lookup, words, types, questions = data.inputs(indices, swap=swap, mirror=mirror)
+            result = base.scenes(proposals, grid, maps, pixels, False, return_masks=True, return_tokens=dense_maps)
+            scene_values, masks = result[:2]
             raw, features, valid, dense, existence = scene_values
             scenes = torch.unique(self.scene[indices])
+            if dense_maps:
+                tokens = result[2]
+                if not hasattr(self, "tokens"):
+                    self.tokens = tokens.new_empty((len(data.paths), *tokens.shape[1:]), dtype=torch.float16)
+                self.tokens[scenes] = tokens.half()
             normalized = F.normalize(masks, dim=-1, eps=1e-6)
             overlap = normalized @ normalized.transpose(1, 2)
             scene_features = torch.cat((features, raw[:, :, :GEOMETRY_DIM], existence.unsqueeze(-1)), -1)
@@ -148,11 +154,19 @@ def fit_counter(base, train, val, columns, max_epochs, deadline, spatial_only=Fa
     train_cache = CountCache(base, train, columns, fit=True)
     val_cache = CountCache(base, val, columns)
     if spatial_only:
-        val_cache.route = val_cache.route & (val.program[:, 2] > 0)
+        val_cache.route = val_cache.route & (val_cache.program[:, 2] > 0)
         val_cache.rows = torch.where(val_cache.route)[0]
-    counter = CountModel(train_cache.features.size(-1)).to(train.program.device)
+    return fit_cached_counter(train_cache, val_cache, max_epochs, deadline)
+
+
+def fit_cached_counter(train_cache, val_cache, max_epochs, deadline, spatial_only=False):
+    route = val_cache.route
+    if spatial_only:
+        route = route & (val_cache.program[:, 2] > 0)
+    val_rows = torch.where(route)[0]
+    counter = CountModel(train_cache.features.size(-1)).to(train_cache.program.device)
     optimizer = torch.optim.AdamW(counter.parameters(), lr=0.001, weight_decay=0.005)
-    labels = val.y.cpu().numpy()
+    labels = val_cache.labels.cpu().numpy()
     auc = lambda logits: float(roc_auc_score(labels, logits.double().sigmoid().cpu().numpy()))
     base_auc = auc(val_cache.base)
     best_auc, best_epoch, best_weights = -1.0, 0, None
@@ -160,14 +174,14 @@ def fit_counter(base, train, val, columns, max_epochs, deadline, spatial_only=Fa
     for epoch in range(1, max_epochs + 1):
         tick = perf_counter()
         counter.train()
-        order = train_cache.rows[torch.randperm(len(train_cache.rows), device=train.program.device)]
-        if not len(order) or not val_cache.route.any():
+        order = train_cache.rows[torch.randperm(len(train_cache.rows), device=train_cache.program.device)]
+        if not len(order) or not len(val_rows):
             break
         for rows in order.split(COUNT_BATCH):
             mass = counter(train_cache, rows)
-            program = train.program[rows]
+            program = train_cache.program[rows]
             prob = select_count(mass, program[:, 0], program[:, 1])
-            losses = F.binary_cross_entropy(prob.clamp(1e-6, 1 - 1e-6), train.y[rows], reduction="none")
+            losses = F.binary_cross_entropy(prob.clamp(1e-6, 1 - 1e-6), train_cache.labels[rows], reduction="none")
             weights = 1 + 2 * train_cache.route[rows].float()
             joint = (mass * train_cache.allowed[rows]).sum(1).clamp_min(1e-8)
             loss = (weights * losses).sum() / weights.sum()
@@ -177,8 +191,8 @@ def fit_counter(base, train, val, columns, max_epochs, deadline, spatial_only=Fa
             loss.backward()
             torch.nn.utils.clip_grad_norm_(counter.parameters(), 3.0, error_if_nonfinite=True)
             optimizer.step()
-        specialized = counter_predictions(counter, val_cache, val_cache.rows)
-        score = auc(combine(val_cache, specialized))
+        specialized = counter_predictions(counter, val_cache, val_rows)
+        score = auc(torch.where(route, combine(val_cache, specialized), val_cache.base))
         history.append(dict(epoch=epoch, auc=score, seconds=round(perf_counter() - tick, 2)))
         print("count specialist", history[-1], flush=True)
         if score > best_auc:
@@ -190,7 +204,7 @@ def fit_counter(base, train, val, columns, max_epochs, deadline, spatial_only=Fa
         counter.load_state_dict(best_weights)
     active = best_auc > base_auc
     report = dict(history=history, best_epoch=best_epoch, use_specialist=active, base_logit_share=BASE_SHARE,
-                  base_auc=base_auc, train_examples=len(train_cache.rows), val_numeric_rows=len(val_cache.rows),
+                  base_auc=base_auc, train_examples=len(train_cache.rows), val_numeric_rows=len(val_rows),
                   tighter_train_constraints=int(train_cache.joint_rows.sum()), conflicting_train_groups=train_cache.conflicts)
     return counter, val_cache, report
 

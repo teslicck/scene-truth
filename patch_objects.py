@@ -60,13 +60,17 @@ def extract_patches(path):
 
 
 class PatchView:
-    def __init__(self, data):
+    def __init__(self, data, scene_ids=None):
         self.data = data
         self.frame, self.y, self.scenes, self.types = data.frame, data.y, data.scenes, data.types
         self.batches = data.batches
-        self.objects = torch.empty(len(data.paths), MAX_OBJECTS, OBJECT_DIM)
-        self.patches = torch.empty(len(data.paths), MAX_OBJECTS, 4, PATCH_SIDE, PATCH_SIDE, dtype=torch.uint8)
-        for index, path in enumerate(data.paths):
+        selected = range(len(data.paths)) if scene_ids is None else scene_ids
+        self.scene_index = torch.full((len(data.paths),), -1, dtype=torch.long)
+        self.objects = torch.empty(len(selected), MAX_OBJECTS, OBJECT_DIM)
+        self.patches = torch.empty(len(selected), MAX_OBJECTS, 4, PATCH_SIDE, PATCH_SIDE, dtype=torch.uint8)
+        for index, scene in enumerate(selected):
+            self.scene_index[scene] = index
+            path = data.paths[scene]
             raw, patches = extract_patches(path)
             self.objects[index].copy_(torch.from_numpy(raw))
             self.patches[index].copy_(torch.from_numpy(patches))
@@ -78,7 +82,9 @@ class PatchView:
         if swap:
             scenes = self.data.swapped_scenes[scenes]
         unique, lookup = torch.unique(scenes, return_inverse=True)
-        source = unique.cpu()
+        source = self.scene_index[unique.cpu()]
+        if (source < 0).any():
+            raise ValueError("Missing requested scene in crop cache")
         grid = self.data.grid[unique.to(self.data.grid.device)]
         return (self.objects[source].to(scenes.device), self.patches[source].to(scenes.device),
                 grid.to(scenes.device), lookup, self.data.tokens[indices], self.types[indices], self.data.program[indices])

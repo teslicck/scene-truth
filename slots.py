@@ -80,7 +80,7 @@ class SlotGrounder(Grounder):
         self.object_output = nn.Sequential(nn.Linear(2 * width + GEOMETRY_DIM, width), nn.LayerNorm(width), nn.GELU())
         self.render = nn.Linear(width, 9)
 
-    def scenes(self, proposals, grid, maps, pixels, reconstruct, return_masks=False):
+    def scenes(self, proposals, grid, maps, pixels, reconstruct, return_masks=False, return_tokens=False):
         shallow, deep = maps
         deep = self.tail(deep.float().contiguous(memory_format=torch.channels_last))
         deep = deep.repeat_interleave(2, dim=2).repeat_interleave(2, dim=3)
@@ -131,6 +131,8 @@ class SlotGrounder(Grounder):
         existence = (self.present(features).squeeze(-1) - free_penalty + mass_prior).sigmoid()
         valid_objects = valid[:, :-1]
         result = (raw, features, valid_objects, dense, existence)
+        if return_tokens:
+            return result, masks[:, :-1], tokens
         if return_masks:
             return result, masks[:, :-1]
         if not reconstruct:

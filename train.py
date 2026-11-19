@@ -1,9 +1,10 @@
-"""Experiment 007. Fine-tune ConvNeXt with paired scene/caption augmentation."""
+"""Experiment 008. Two ConvNeXt resolutions with fixed category-dependent blending."""
 
 from time import perf_counter
 
 START = perf_counter()
 import os
+from copy import deepcopy
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 from datetime import datetime, timezone
@@ -20,21 +21,23 @@ import pandas as pd
 import PIL
 import scipy
 import sklearn
-from scipy.special import expit, logit
+from scipy.special import expit
 from sklearn.metrics import roc_auc_score, accuracy_score, log_loss
 import torch
 import torchvision
 from torch.nn import functional as F
 
-from counter import CountCache, combine, counter_predictions, fit_counter, inspect_disagreements
+from counter import CountCache, combine, counter_predictions, fit_counter
+from semantics import OPS
 from augment import count_examples, mirror_caption
 from patch_objects import IMAGE_SIDE, PATCH_SIDE, PatchGrounder, PatchView
 from scene_data import ImageFiles, Split, find_root, schema, training_vocabulary
 from slots import FREE_SLOTS, SLOT_STEPS, SlotGrounder, image_encoder
 from vision import SIZE, MAX_OBJECTS
 
-EXP = "007-finetune-mirrored-counts"
+EXP = "008-multiscale-routed-ensemble"
 SEED, SCENES_PER_BATCH, LR = 42, 32, 0.0008
+SECOND_SIZE, SECOND_SEED = 224, 314
 TAIL_LR = 0.000025
 PATCH_SEED = 137
 MAX_EPOCHS = int(os.environ.get("SCENE_EPOCHS", "42"))
@@ -56,14 +59,15 @@ def metrics(y, p):
 
 
 @torch.inference_mode()
-def predict(model, data, swap=False, indices=None):
+def predict(model, data, swap=False, indices=None, logits=False):
     model.eval()
     predictions = np.empty((len(data.frame) if indices is None else len(indices), 3), dtype=np.float64)
     batches = data.batches(SCENES_PER_BATCH) if indices is None else indices.split(SCENES_PER_BATCH)
     offset = 0
     for ix in batches:
         scores, _ = model(*data.inputs(ix, swap=swap))
-        probabilities = torch.stack(scores, 1).double().sigmoid().cpu().numpy()
+        values = torch.stack(scores, 1).double()
+        probabilities = (values if logits else values.sigmoid()).cpu().numpy()
         rows = ix.cpu().numpy() if indices is None else slice(offset, offset + len(ix))
         predictions[rows] = probabilities
         offset += len(ix)
@@ -150,23 +154,37 @@ def fit_member(model, tr, va, rng, name, deadline):
     return best_probs, dict(history=history, best_epoch=best_epoch, stop_reason=stop)
 
 
-def blend(slot, crop):
-    return expit(0.5 * logit(np.clip(slot, 1e-15, 1 - 1e-15)) + 0.5 * logit(np.clip(crop, 1e-15, 1 - 1e-15)))
+def slot_logits(cache, counter, trained):
+    rows = torch.where(cache.route & (cache.program[:, 2] > 0))[0]
+    special = counter_predictions(counter, cache, rows) if trained else cache.base
+    corrected = combine(cache, special)
+    return cache.base.double().cpu().numpy(), corrected.double().cpu().numpy()
 
 
-def ensemble_predict(winner, model, counter, active, crop_model, data, columns, crop_view=None, swap=False):
-    if winner != "crop":
-        if active:
-            cache = CountCache(model, data, columns, swap=swap)
-            logits = combine(cache, counter_predictions(counter, cache, cache.rows))
-            slot = logits.double().sigmoid().cpu().numpy()
-            del cache
-        else:
-            slot = predict(model, data, swap=swap)[:, 0]
-        if winner == "slots":
-            return slot
-    crop = predict(crop_model, crop_view or PatchView(data), swap=swap)[:, 0]
-    return crop if winner == "crop" else blend(slot, crop)
+def routed_logits(data, columns, small, large, crop):
+    program = data.program.cpu().numpy()
+    binding = program[:, 0] == OPS.index("binding")
+    spatial = (program[:, 2] > 0) & np.isin(program[:, 0], [OPS.index(op) for op in ("exact", "ge", "le")])
+    if columns["type"] in data.frame:
+        categories = data.frame[columns["type"]]
+        known = categories.isin(("attribute", "binding", "comparison", "counting", "negation",
+                                 "position", "spatial", "spatial_counting", "spatial_negation")).to_numpy()
+        binding = np.where(known, categories.eq("binding").fillna(False).to_numpy(dtype=bool), binding)
+        spatial = np.where(known, categories.eq("spatial_counting").fillna(False).to_numpy(dtype=bool), spatial)
+    small_base, small_count = small
+    large_base, large_count = large
+    small_routed = np.where(spatial, small_count, small_base)
+    large_routed = np.where(spatial, large_count, large_base)
+    base_mean = (small_base + large_base) / 2
+    slot_mean = (small_routed + large_routed) / 2
+    scores = {
+        "slots160_base": small_base, "slots224_base": large_base,
+        "slots160_routed": small_routed, "slots224_routed": large_routed,
+        "crop": crop, "dual_base": base_mean, "dual_spatial_counter": slot_mean,
+        "dual_binding_crop": np.where(binding, (base_mean + crop) / 2, base_mean),
+        "ensemble": np.where(binding, (slot_mean + crop) / 2, slot_mean),
+    }
+    return scores, binding, spatial
 
 
 def write_submission(ids, predictions, out, output_dir):
@@ -193,7 +211,6 @@ def main():
     if MAX_EPOCHS < 1:
         raise ValueError("SCENE_EPOCHS must be positive")
     random.seed(SEED)
-    rng = np.random.default_rng(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     torch.set_num_threads(min(4, os.cpu_count() or 1))
@@ -207,7 +224,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     val_file = next(root / n for n in ["val.csv", "validation.csv"] if (root / n).exists())
     train = pd.read_csv(root / "train.csv")
-    val = pd.read_csv(val_file)
+    val = pd.read_csv(val_file, dtype={"id": "string"})
     columns = schema(train)
     original_rows = len(train)
     train = count_examples(train, columns)
@@ -223,12 +240,12 @@ def main():
         experiment=EXP,
         code_commit=os.environ.get("EXPERIMENT_COMMIT"),
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
-        architecture="ConvNeXt-Tiny with final three blocks of stage 3 fine-tuned, slots and count specialist + region CNN",
+        architecture="Independent 160px/224px ConvNeXt-Tiny slot models, spatial-only count specialists, binding-only crop CNN",
         tail_learning_rate=TAIL_LR,
         augmentation=dict(original_train_rows=original_rows, derived_count_rows=len(train) - original_rows,
                           mirror_probability_slots=0.5),
         fit_split="train",
-        selection="Highest validation AUC among slot pipeline, crop CNN, and equal-weight mean of their logits. Prefer slots on exact tie.",
+        selection="Checkpoint selection on validation. Submission always uses the predefined category-dependent ensemble.",
         scenes_per_batch=SCENES_PER_BATCH,
         seed=SEED,
         learning_rate=LR,
@@ -244,7 +261,6 @@ def main():
         train_data=tr.summary(columns, True),
         val_data=va.summary(columns),
         shared_train_val_image_paths=len(set(tr.paths) & set(va.paths)),
-        history=[],
         device=torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
         versions=dict(
             python=platform.python_version(),
@@ -258,77 +274,85 @@ def main():
         ),
     )
     report["preparation_seconds"] = round(perf_counter() - START, 2)
-    model = SlotGrounder(len(vocab) + 2, len(types) + 1, tail).to(device)
-    best_probs, slot_history = fit_member(model, tr, va, rng, "slots", START + 25 * 60)
-    report.update(slot_history)
-    counter, val_cache, count_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS), START + 28 * 60)
-    specialized = counter_predictions(counter, val_cache, val_cache.rows)
-    mix = combine(val_cache, specialized).double().sigmoid().cpu().numpy()
-    pure = specialized.double().sigmoid().cpu().numpy()
-    active = count_report["use_specialist"]
-    slot_probs = mix if active else best_probs[:, 0]
-    report["baseline_validation"] = metrics(yval, best_probs[:, 0])
-    report["candidate_validation"] = metrics(yval, mix)
-    count_report["disagreements"] = inspect_disagreements(out, model, counter, va, val_cache, specialized, columns)
-    route = val_cache.route.cpu().numpy()
-    count_report["numeric_rows"] = {
-        name: metrics(yval[route], predictions[route])
-        for name, predictions in (("baseline", best_probs[:, 0]), ("specialist", pure), ("combined", mix))
-    }
-    report["count_specialist"] = count_report
-    del val_cache
+    members = []
+    val_slots = []
+    report["slot_members"] = {}
+    for image_size, seed, fit_minutes, counter_minutes in [(SIZE, SEED, 14, 16), (SECOND_SIZE, SECOND_SEED, 30, 32)]:
+        if image_size != SIZE:
+            tr.banks.clear()
+            va.banks.clear()
+            tr.load_resolution(encoder, device, image_size)
+            va.load_resolution(encoder, device, image_size)
+        torch.manual_seed(seed)
+        model = SlotGrounder(len(vocab) + 2, len(types) + 1, deepcopy(tail), image_size=image_size).to(device)
+        _, history = fit_member(model, tr, va, np.random.default_rng(seed), f"slots {image_size}", START + fit_minutes * 60)
+        counter, cache, counter_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS),
+                                                    START + counter_minutes * 60, spatial_only=True)
+        trained = counter_report["best_epoch"] > 0
+        counter_report["improved_validation_auc"] = counter_report.pop("use_specialist")
+        val_slots.append(slot_logits(cache, counter, trained))
+        members.append((image_size, model, counter, trained))
+        report["slot_members"][str(image_size)] = dict(seed=seed, feature_side=model.side, **history,
+                                                      counter=counter_report, counter_applied_to_spatial=trained)
+        del cache
+    tr.banks.clear()
+    va.banks.clear()
     tick = perf_counter()
     crop_train, crop_val = PatchView(tr), PatchView(va)
     crop_prep = perf_counter() - tick
     torch.manual_seed(PATCH_SEED)
     crop_model = PatchGrounder(len(vocab) + 2, len(types) + 1).to(device)
-    crop_scores, crop_history = fit_member(crop_model, crop_train, crop_val, np.random.default_rng(PATCH_SEED),
-                                            "crop CNN", START + 42 * 60)
-    del crop_train
-    crop_probs = crop_scores[:, 0]
-    members = {"slots": slot_probs, "mean_logits": blend(slot_probs, crop_probs), "crop": crop_probs}
-    member_metrics = {name: metrics(yval, scores) for name, scores in members.items()}
-    winner = max(members, key=lambda name: member_metrics[name]["auc"])
-    final_val = members[winner]
-    report["validation"] = member_metrics[winner]
-    report["ensemble"] = dict(selected=winner, validation=member_metrics,
-                              both_wrong_at_half=int(((slot_probs >= 0.5) != yval)[(crop_probs >= 0.5) != yval].sum()),
-                              disagree_at_half=int(np.sum((slot_probs >= 0.5) != (crop_probs >= 0.5))))
+    _, crop_history = fit_member(crop_model, crop_train, crop_val, np.random.default_rng(PATCH_SEED),
+                                 "crop CNN", START + 42 * 60)
+    crop_val_logits = predict(crop_model, crop_val, logits=True)[:, 0]
     report["crop_model"] = dict(**crop_history, seed=PATCH_SEED, image_size=IMAGE_SIDE, patch_size=PATCH_SIDE,
                                 preparation_seconds=round(crop_prep, 2))
-    report["by_type"] = {}
-    for name, ix in val.groupby(columns["type"]).indices.items():
-        numeric_ix = ix[route[ix]]
-        report["by_type"][str(name)] = dict(
-            **metrics(yval[ix], final_val[ix]), grammar_coverage=float(va.covered[ix].mean()),
-            baseline_auc=metrics(yval[ix], best_probs[ix, 0])["auc"],
-            candidate_auc=metrics(yval[ix], mix[ix])["auc"], numeric_rows=len(numeric_ix),
-            specialist_auc_on_numeric=metrics(yval[numeric_ix], pure[numeric_ix])["auc"],
-            model_auc={model_name: metrics(yval[ix], values[ix])["auc"] for model_name, values in members.items()},
-        )
-    report["validation_diagnostics"] = dict(
-        neural_branch=metrics(yval, best_probs[:, 2]),
-        executor_on_parsed=metrics(yval[va.covered], best_probs[va.covered, 1]),
-        fused_on_unparsed=metrics(yval[~va.covered], best_probs[~va.covered, 0]),
-    )
-    if len(va.paths) > 1:
-        swapped_scores = ensemble_predict(winner, model, counter, active, crop_model, va, columns, crop_val, swap=True)
-        report["validation_diagnostics"]["different_image"] = metrics(yval, swapped_scores)
-    sample = np.sort(
-        np.random.default_rng(SEED).choice(len(train), min(2048, len(train)), replace=False)
-    )
-    sample = torch.as_tensor(sample, device=device)
-    report["baseline_train_diagnostic"] = metrics(
-        tr.y[sample].cpu().numpy(), predict(model, tr, indices=sample)[:, 0]
-    )
-    del crop_val, tr, va
+    del crop_train, crop_val, tr
+
+    scores, binding, spatial = routed_logits(va, columns, *val_slots, crop_val_logits)
+    probabilities = {name: expit(values) for name, values in scores.items()}
+    report["ensemble"] = dict(selected="ensemble", binding_rows=int(binding.sum()), spatial_count_rows=int(spatial.sum()),
+                              validation={name: metrics(yval, p) for name, p in probabilities.items()})
+    report["validation"] = report["ensemble"]["validation"]["ensemble"]
+    report["by_type"] = {
+        str(name): dict(**metrics(yval[rows], probabilities["ensemble"][rows]),
+                        model_auc={key: metrics(yval[rows], p[rows])["auc"] for key, p in probabilities.items()})
+        for name, rows in val.groupby(columns["type"]).indices.items()
+    }
+    pairs = val[["id", columns["image"], columns["type"], columns["label"]]].copy()
+    for name, values in scores.items():
+        pairs[f"logit_{name}"] = values
+    pairs.to_csv(out / "validation_logits.csv", index=False)
+    report["validation_logits_file"] = "validation_logits.csv"
+    # Resample whole scenes to preserve dependence between captions from the same image.
+    bootstrap = np.random.default_rng(SEED)
+    deltas = []
+    for _ in range(200):
+        sampled = bootstrap.integers(len(va.groups), size=len(va.groups))
+        rows = np.concatenate([va.groups[index] for index in sampled])
+        if np.unique(yval[rows]).size == 2:
+            deltas.append(roc_auc_score(yval[rows], scores["ensemble"][rows])
+                          - roc_auc_score(yval[rows], scores["slots160_routed"][rows]))
+    report["auc_delta_vs_160_spatial"] = dict(
+        estimate=report["validation"]["auc"] - report["ensemble"]["validation"]["slots160_routed"]["auc"],
+        bootstrap_scenes_95pct=np.quantile(deltas, [0.025, 0.975]).tolist() if deltas else None,
+        replicates=len(deltas))
+    del va
     test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
-    report["submission_input"] = dict(
-        category_column_present=columns["type"] in test,
-        unknown_category_rows=int((~test[columns["type"]].isin(types)).sum()) if columns["type"] in test else len(test),
-    )
     te = Split(test, "test", columns, files, vocab, types, device, encoder)
-    pred = ensemble_predict(winner, model, counter, active, crop_model, te, columns)
+    test_slots = []
+    for image_size, model, counter, trained in members:
+        if image_size != SIZE:
+            te.load_resolution(encoder, device, image_size)
+        cache = CountCache(model, te, columns)
+        test_slots.append(slot_logits(cache, counter, trained))
+        del cache
+    te.banks.clear()
+    test_crop = predict(crop_model, PatchView(te), logits=True)[:, 0]
+    test_scores, binding, spatial = routed_logits(te, columns, *test_slots, test_crop)
+    pred = expit(test_scores["ensemble"])
+    report["submission_input"] = dict(category_column_present=columns["type"] in test,
+                                      binding_rows=int(binding.sum()), spatial_count_rows=int(spatial.sum()))
     kaggle_working = Path("/kaggle/working")
     report["submission"] = write_submission(test.id, pred, out, kaggle_working if kaggle_working.is_dir() else out)
     elapsed = perf_counter() - START

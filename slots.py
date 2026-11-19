@@ -13,7 +13,6 @@ from grounder import Grounder
 from vision import COLORS, GEOMETRY_DIM, GRID, MAX_OBJECTS, SIZE
 
 
-FEATURE_SIDE = SIZE // 8
 FEATURE_CHANNELS = 192 + 384
 FREE_SLOTS = 4
 SLOT_STEPS = 3
@@ -33,18 +32,19 @@ def image_encoder(device):
 
 
 @torch.no_grad()
-def cache_features(paths, encoder, device, name, mirror=False):
+def cache_features(paths, encoder, device, name, mirror=False, image_size=SIZE):
     # Keep each resolution native. Only the frozen prefix is cached.
-    shallow_bank = torch.empty(len(paths), 192, FEATURE_SIDE, FEATURE_SIDE, dtype=torch.float16)
-    deep_bank = torch.empty(len(paths), 384, FEATURE_SIDE // 2, FEATURE_SIDE // 2, dtype=torch.float16)
-    pixels = torch.empty(len(paths), 3, FEATURE_SIDE, FEATURE_SIDE)
+    side = image_size // 8
+    shallow_bank = torch.empty(len(paths), 192, side, side, dtype=torch.float16)
+    deep_bank = torch.empty(len(paths), 384, side // 2, side // 2, dtype=torch.float16)
+    pixels = torch.empty(len(paths), 3, side, side)
     mean = torch.tensor([0.485, 0.456, 0.406], device=device)[None, :, None, None]
     std = torch.tensor([0.229, 0.224, 0.225], device=device)[None, :, None, None]
     for start in range(0, len(paths), 48):
         images = []
         for path in paths[start : start + 48]:
             with Image.open(path) as source:
-                image = source.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR)
+                image = source.convert("RGB").resize((image_size, image_size), Image.Resampling.BILINEAR)
                 images.append(np.asarray(image))
         rgb = torch.from_numpy(np.stack(images)).to(device).permute(0, 3, 1, 2).float() / 255
         if mirror:
@@ -56,15 +56,16 @@ def cache_features(paths, encoder, device, name, mirror=False):
         shallow_bank[start:end].copy_(shallow)
         deep_bank[start:end].copy_(deep)
         pixels[start:end].copy_(F.avg_pool2d(rgb, 8))
-    print(f"{name}: cached {len(paths)} scenes (mirror={mirror})", flush=True)
+    print(f"{name}: cached {len(paths)} scenes at {image_size}px (mirror={mirror})", flush=True)
     return shallow_bank, deep_bank, pixels
 
 
 class SlotGrounder(Grounder):
-    def __init__(self, vocab_size, types, tail, width=96):
+    def __init__(self, vocab_size, types, tail, width=96, image_size=SIZE):
         super().__init__(vocab_size, types, width)
         self.tail = tail
-        coordinates = (torch.arange(FEATURE_SIDE, dtype=torch.float32) + 0.5) / FEATURE_SIDE
+        self.side = image_size // 8
+        coordinates = (torch.arange(self.side, dtype=torch.float32) + 0.5) / self.side
         yy, xx = torch.meshgrid(coordinates, coordinates, indexing="ij")
         self.register_buffer("xy", torch.stack((xx, yy), -1).reshape(-1, 2))
         self.visual = nn.Sequential(nn.Linear(FEATURE_CHANNELS + 5, width), nn.LayerNorm(width), nn.GELU())
@@ -88,12 +89,14 @@ class SlotGrounder(Grounder):
         xy = self.xy.expand(scene_count, -1, -1)
         rgb = pixels.flatten(2).transpose(1, 2)
         tokens = self.visual(torch.cat((maps.flatten(2).transpose(1, 2).float(), rgb, xy), -1))
-        pooled = F.avg_pool2d(tokens.transpose(1, 2).reshape(scene_count, -1, FEATURE_SIDE, FEATURE_SIDE), 2)
+        pooled = F.avg_pool2d(tokens.transpose(1, 2).reshape(scene_count, -1, self.side, self.side), 2)
+        coarse = grid.transpose(1, 2).reshape(scene_count, -1, GRID, GRID)
+        grid = F.interpolate(coarse, size=pooled.shape[-2:], mode="bilinear", align_corners=False).flatten(2).transpose(1, 2)
         dense = self.dense_norm(pooled.flatten(2).transpose(1, 2) + self.grid(grid))
         guided = proposals[:, :, 5] > 0
         valid = F.pad(guided, (0, FREE_SLOTS + 1), value=True)
         prior_xy = proposals[:, :, None, :2]
-        spread = (proposals[:, :, None, 3:5] * 0.55).clamp_min(1 / FEATURE_SIDE)
+        spread = (proposals[:, :, None, 3:5] * 0.55).clamp_min(1 / self.side)
         distance = (((xy[:, None] - prior_xy) / spread) ** 2).sum(-1)
         location_bias = F.pad((-0.5 * distance).clamp_min(-8), (0, 0, 0, FREE_SLOTS + 1))
         seeds = (-0.5 * distance).softmax(-1) @ tokens
@@ -124,7 +127,7 @@ class SlotGrounder(Grounder):
         proposal_features = F.pad(proposal_features, (0, 0, 0, FREE_SLOTS))
         features = self.object_output(torch.cat((slots[:, :-1], proposal_features, geometry), -1))
         free_penalty = F.pad(torch.full_like(area[:, MAX_OBJECTS:-1], 6.0), (MAX_OBJECTS, 0))
-        mass_prior = (area[:, :-1] * FEATURE_SIDE**2).clamp_min(0.01).log().clamp(-4, 2)
+        mass_prior = (area[:, :-1] * self.side**2).clamp_min(0.01).log().clamp(-4, 2)
         existence = (self.present(features).squeeze(-1) - free_penalty + mass_prior).sigmoid()
         valid_objects = valid[:, :-1]
         result = (raw, features, valid_objects, dense, existence)
@@ -139,8 +142,7 @@ class SlotGrounder(Grounder):
             colors[:, :, None] + gradients_x[:, :, None] * delta[..., :1] + gradients_y[:, :, None] * delta[..., 1:]
         ).sigmoid()
         decoded = (masks[..., None] * rendered).sum(1)
-        foreground = grid[..., -1].reshape(scene_count, GRID, GRID).repeat_interleave(2, 1).repeat_interleave(2, 2)
-        foreground = foreground.flatten(1)
+        foreground = F.interpolate(coarse[:, -1:], size=(self.side, self.side), mode="nearest").flatten(1)
         reconstruction = ((decoded - rgb).square() * (1 + 3 * foreground[..., None])).mean()
         background = F.binary_cross_entropy(masks[:, -1].clamp(1e-5, 1 - 1e-5), 1 - foreground)
         return result, reconstruction + 0.15 * background

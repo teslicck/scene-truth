@@ -10,7 +10,7 @@ from sklearn.metrics import roc_auc_score
 
 from grounder import select_count
 from semantics import CONCEPTS, OPS, POSITIONS, REL_NAMES, NUM, clean
-from slots import FEATURE_SIDE, FREE_SLOTS
+from slots import FREE_SLOTS
 from vision import GEOMETRY_DIM, MAX_OBJECTS
 
 
@@ -144,9 +144,12 @@ def combine(cache, specialized):
     return torch.where(cache.route, BASE_SHARE * cache.base + (1 - BASE_SHARE) * specialized, cache.base)
 
 
-def fit_counter(base, train, val, columns, max_epochs, deadline):
+def fit_counter(base, train, val, columns, max_epochs, deadline, spatial_only=False):
     train_cache = CountCache(base, train, columns, fit=True)
     val_cache = CountCache(base, val, columns)
+    if spatial_only:
+        val_cache.route = val_cache.route & (val.program[:, 2] > 0)
+        val_cache.rows = torch.where(val_cache.route)[0]
     counter = CountModel(train_cache.features.size(-1)).to(train.program.device)
     optimizer = torch.optim.AdamW(counter.parameters(), lr=0.001, weight_decay=0.005)
     labels = val.y.cpu().numpy()
@@ -213,7 +216,7 @@ def inspect_disagreements(out, base, counter, data, cache, scores, columns):
     _, masks = base.scenes(*inputs[:4], False, return_masks=True)
     filename = "validation_slot_masks.npz"
     np.savez_compressed(out / filename, rows=rows.cpu().numpy(),
-                        masks=masks[inputs[4]].reshape(len(rows), BINS-1, FEATURE_SIDE, FEATURE_SIDE).half().cpu().numpy())
+                        masks=masks[inputs[4]].reshape(len(rows), BINS-1, base.side, base.side).half().cpu().numpy())
     mass = counter(cache, rows).cpu().tolist()
     return [dict(row=row, mask_index=index, mask_file=filename, caption=data.frame.iloc[row][columns["caption"]],
                  label=int(data.y[row]), baseline=float(cache.base[row].sigmoid()), specialist=float(scores[row].sigmoid()),

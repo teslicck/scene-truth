@@ -10,7 +10,7 @@ from torch.nn.utils.rnn import pad_sequence
 from semantics import clean, encode, structure
 from augment import mirror_caption
 from slots import cache_features
-from vision import GRID, extract
+from vision import GRID, SIZE, extract
 
 
 def find_root():
@@ -100,7 +100,9 @@ class Split:
         cache_bytes = objs.nbytes + grids.nbytes
         if device.type == "cuda" and cache_bytes < torch.cuda.mem_get_info()[0] * 0.3:
             self.objects, self.grid = self.objects.to(device), self.grid.to(device)
-        self.banks = [cache_features(self.paths, encoder, device, name)]
+        self.name = name
+        self.banks = []
+        self.load_resolution(encoder, device, SIZE)
         def tokenize(texts):
             return pad_sequence([torch.tensor([vocab.get(w, 1) for w in clean(s).split()] or [1])
                                  for s in texts], batch_first=True).to(device)
@@ -109,7 +111,6 @@ class Split:
         self.types = torch.tensor([types.get(v, 0) for v in type_values], device=device)
         self.program = torch.tensor([encode(s) for s in captions], device=device)
         if name == "train":
-            self.banks.append(cache_features(self.paths, encoder, device, name, mirror=True))
             mirrored = [mirror_caption(text) for text in captions]
             self.mirror_tokens = tokenize(mirrored)
             self.mirror_program = torch.tensor([encode(text) for text in mirrored], device=device)
@@ -133,6 +134,11 @@ class Split:
             f"{name}: {len(frame)} rows / {len(self.paths)} images; grammar {self.covered.mean():.1%}",
             flush=True,
         )
+
+    def load_resolution(self, encoder, device, image_size):
+        self.banks.clear()
+        for mirror in ([False, True] if self.name == "train" else [False]):
+            self.banks.append(cache_features(self.paths, encoder, device, self.name, mirror, image_size))
 
     def batches(self, scenes_per_batch, rng=None):
         order = range(len(self.groups)) if rng is None else rng.permutation(len(self.groups))

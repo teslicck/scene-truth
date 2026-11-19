@@ -1,4 +1,4 @@
-"""Experiment 004. Train the 003b baseline, then fit a frozen-slot count specialist."""
+"""Experiment 005. Compare a slot model, a high-resolution region CNN and their ensemble."""
 
 from time import perf_counter
 
@@ -18,17 +18,20 @@ import pandas as pd
 import PIL
 import scipy
 import sklearn
+from scipy.special import expit, logit
 from sklearn.metrics import roc_auc_score, accuracy_score, log_loss
 import torch
 from torch.nn import functional as F
 
 from counter import CountCache, combine, counter_predictions, fit_counter, inspect_disagreements
+from patch_objects import IMAGE_SIDE, PATCH_SIDE, PatchGrounder, PatchView
 from scene_data import ImageFiles, Split, find_root, schema, training_vocabulary
 from slots import FREE_SLOTS, SLOT_STEPS, SlotGrounder, image_encoder
 from vision import SIZE, MAX_OBJECTS
 
-EXP = "004-count-distribution"
+EXP = "005-slot-crop-ensemble"
 SEED, SCENES_PER_BATCH, LR = 42, 32, 0.0008
+PATCH_SEED = 137
 MAX_EPOCHS = int(os.environ.get("SCENE_EPOCHS", "42"))
 PATIENCE = 8
 
@@ -91,6 +94,68 @@ def objective(model, tr, ix):
     return loss, reconstruction.detach()
 
 
+def fit_member(model, tr, va, rng, name, deadline):
+    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.001)
+    schedule = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        opt, mode="max", factor=0.5, patience=2, threshold=0.0001, threshold_mode="abs"
+    )
+    history = []
+    best_auc, best_epoch = -1.0, 0
+    stop = "epoch limit"
+    yval = va.y.cpu().numpy()
+    for epoch in range(1, MAX_EPOCHS + 1):
+        tick = perf_counter()
+        model.train()
+        losses, reconstructions = [], []
+        for ix in tr.batches(SCENES_PER_BATCH, rng):
+            opt.zero_grad(set_to_none=True)
+            loss, reconstruction = objective(model, tr, ix)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0, error_if_nonfinite=True)
+            opt.step()
+            losses.append(loss.detach())
+            reconstructions.append(reconstruction)
+        val_probs = predict(model, va)
+        vm = metrics(yval, val_probs[:, 0])
+        record = dict(epoch=epoch, auc=vm["auc"], log_loss=vm["log_loss"],
+                      train_objective=torch.stack(losses).mean().item(),
+                      train_reconstruction=torch.stack(reconstructions).mean().item(),
+                      lr=opt.param_groups[0]["lr"], seconds=round(perf_counter() - tick, 2))
+        history.append(record)
+        print(name, record, flush=True)
+        if vm["auc"] > best_auc:
+            best_auc, best_epoch, best_probs = vm["auc"], epoch, val_probs
+            best = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        schedule.step(vm["auc"])
+        if epoch - best_epoch >= PATIENCE:
+            stop = "validation patience"
+            break
+        if perf_counter() + record["seconds"] > deadline:
+            stop = "wall clock reserve"
+            break
+    model.load_state_dict(best)
+    return best_probs, dict(history=history, best_epoch=best_epoch, stop_reason=stop)
+
+
+def blend(slot, crop):
+    return expit(0.5 * logit(np.clip(slot, 1e-15, 1 - 1e-15)) + 0.5 * logit(np.clip(crop, 1e-15, 1 - 1e-15)))
+
+
+def ensemble_predict(winner, model, counter, active, crop_model, data, columns, crop_view=None, swap=False):
+    if winner != "crop":
+        if active:
+            cache = CountCache(model, data, columns, swap=swap)
+            logits = combine(cache, counter_predictions(counter, cache, cache.rows))
+            slot = logits.double().sigmoid().cpu().numpy()
+            del cache
+        else:
+            slot = predict(model, data, swap=swap)[:, 0]
+        if winner == "slots":
+            return slot
+    crop = predict(crop_model, crop_view or PatchView(data), swap=swap)[:, 0]
+    return crop if winner == "crop" else blend(slot, crop)
+
+
 def main():
     if MAX_EPOCHS < 1:
         raise ValueError("SCENE_EPOCHS must be positive")
@@ -122,9 +187,9 @@ def main():
         experiment=EXP,
         code_commit=os.environ.get("EXPERIMENT_COMMIT"),
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
-        architecture="003b ResNet-34 slot grounder plus a count-distribution specialist with mask overlap attention and joint train constraints",
+        architecture="004 slot and count model + independent RGB/silhouette region CNN with object self-attention",
         fit_split="train",
-        selection="Select base and specialist checkpoints by validation ROC-AUC. Keep baseline on tie or regression.",
+        selection="Highest validation AUC among slot pipeline, crop CNN, and equal-weight mean of their logits. Prefer slots on exact tie.",
         scenes_per_batch=SCENES_PER_BATCH,
         seed=SEED,
         learning_rate=LR,
@@ -154,57 +219,14 @@ def main():
     )
     report["preparation_seconds"] = round(perf_counter() - START, 2)
     model = SlotGrounder(len(vocab) + 2, len(types) + 1).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.001)
-    schedule = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        opt, mode="max", factor=0.5, patience=2, threshold=0.0001, threshold_mode="abs"
-    )
-    best_auc, best_epoch = -1.0, 0
-    for epoch in range(1, MAX_EPOCHS + 1):
-        tick = perf_counter()
-        model.train()
-        losses = []
-        reconstructions = []
-        for ix in tr.batches(SCENES_PER_BATCH, rng):
-            opt.zero_grad(set_to_none=True)
-            loss, reconstruction = objective(model, tr, ix)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0, error_if_nonfinite=True)
-            opt.step()
-            losses.append(loss.detach())
-            reconstructions.append(reconstruction)
-        val_probs = predict(model, va)
-        vm = metrics(yval, val_probs[:, 0])
-        record = dict(
-            epoch=epoch,
-            auc=vm["auc"],
-            log_loss=vm["log_loss"],
-            train_objective=torch.stack(losses).mean().item(),
-            train_reconstruction=torch.stack(reconstructions).mean().item(),
-            lr=opt.param_groups[0]["lr"],
-            seconds=round(perf_counter() - tick, 2),
-        )
-        report["history"].append(record)
-        print(record, flush=True)
-        if vm["auc"] > best_auc:
-            best_auc, best_epoch, best_probs = vm["auc"], epoch, val_probs
-            best = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        schedule.step(vm["auc"])
-        if epoch - best_epoch >= PATIENCE:
-            report["stop_reason"] = "validation patience"
-            break
-        if perf_counter() - START + record["seconds"] > 32 * 60:
-            report["stop_reason"] = "wall clock reserve for diagnostics and test inference"
-            break
-    model.load_state_dict(best)
-    report.setdefault("stop_reason", "epoch limit")
-    report["best_epoch"] = best_epoch
-    counter, val_cache, count_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS), START + 42 * 60)
+    best_probs, slot_history = fit_member(model, tr, va, rng, "slots", START + 18 * 60)
+    report.update(slot_history)
+    counter, val_cache, count_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS), START + 21 * 60)
     specialized = counter_predictions(counter, val_cache, val_cache.rows)
     mix = combine(val_cache, specialized).double().sigmoid().cpu().numpy()
     pure = specialized.double().sigmoid().cpu().numpy()
     active = count_report["use_specialist"]
-    final_val = mix if active else best_probs[:, 0]
-    report["validation"] = metrics(yval, final_val)
+    slot_probs = mix if active else best_probs[:, 0]
     report["baseline_validation"] = metrics(yval, best_probs[:, 0])
     report["candidate_validation"] = metrics(yval, mix)
     count_report["disagreements"] = inspect_disagreements(out, model, counter, va, val_cache, specialized, columns)
@@ -214,6 +236,26 @@ def main():
         for name, predictions in (("baseline", best_probs[:, 0]), ("specialist", pure), ("combined", mix))
     }
     report["count_specialist"] = count_report
+    del val_cache
+    tick = perf_counter()
+    crop_train, crop_val = PatchView(tr), PatchView(va)
+    crop_prep = perf_counter() - tick
+    torch.manual_seed(PATCH_SEED)
+    crop_model = PatchGrounder(len(vocab) + 2, len(types) + 1).to(device)
+    crop_scores, crop_history = fit_member(crop_model, crop_train, crop_val, np.random.default_rng(PATCH_SEED),
+                                            "crop CNN", START + 40 * 60)
+    del crop_train
+    crop_probs = crop_scores[:, 0]
+    members = {"slots": slot_probs, "mean_logits": blend(slot_probs, crop_probs), "crop": crop_probs}
+    member_metrics = {name: metrics(yval, scores) for name, scores in members.items()}
+    winner = max(members, key=lambda name: member_metrics[name]["auc"])
+    final_val = members[winner]
+    report["validation"] = member_metrics[winner]
+    report["ensemble"] = dict(selected=winner, validation=member_metrics,
+                              both_wrong_at_half=int(((slot_probs >= 0.5) != yval)[(crop_probs >= 0.5) != yval].sum()),
+                              disagree_at_half=int(np.sum((slot_probs >= 0.5) != (crop_probs >= 0.5))))
+    report["crop_model"] = dict(**crop_history, seed=PATCH_SEED, image_size=IMAGE_SIDE, patch_size=PATCH_SIDE,
+                                preparation_seconds=round(crop_prep, 2))
     report["by_type"] = {}
     for name, ix in val.groupby(columns["type"]).indices.items():
         numeric_ix = ix[route[ix]]
@@ -222,6 +264,7 @@ def main():
             baseline_auc=metrics(yval[ix], best_probs[ix, 0])["auc"],
             candidate_auc=metrics(yval[ix], mix[ix])["auc"], numeric_rows=len(numeric_ix),
             specialist_auc_on_numeric=metrics(yval[numeric_ix], pure[numeric_ix])["auc"],
+            model_auc={model_name: metrics(yval[ix], values[ix])["auc"] for model_name, values in members.items()},
         )
     report["validation_diagnostics"] = dict(
         neural_branch=metrics(yval, best_probs[:, 2]),
@@ -229,10 +272,8 @@ def main():
         fused_on_unparsed=metrics(yval[~va.covered], best_probs[~va.covered, 0]),
     )
     if len(va.paths) > 1:
-        swapped = CountCache(model, va, columns, swap=True)
-        swapped_scores = combine(swapped, counter_predictions(counter, swapped, swapped.rows)) if active else swapped.base
-        report["validation_diagnostics"]["different_image"] = metrics(yval, swapped_scores.double().sigmoid().cpu().numpy())
-        del swapped
+        swapped_scores = ensemble_predict(winner, model, counter, active, crop_model, va, columns, crop_val, swap=True)
+        report["validation_diagnostics"]["different_image"] = metrics(yval, swapped_scores)
     sample = np.sort(
         np.random.default_rng(SEED).choice(len(train), min(2048, len(train)), replace=False)
     )
@@ -240,15 +281,10 @@ def main():
     report["baseline_train_diagnostic"] = metrics(
         tr.y[sample].cpu().numpy(), predict(model, tr, indices=sample)[:, 0]
     )
-    del tr, va, val_cache
+    del crop_val, tr, va
     test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
     te = Split(test, "test", columns, files, vocab, types, device, encoder)
-    if active:
-        test_cache = CountCache(model, te, columns)
-        test_logits = combine(test_cache, counter_predictions(counter, test_cache, test_cache.rows))
-        pred = test_logits.double().sigmoid().cpu().numpy()
-    else:
-        pred = predict(model, te)[:, 0]
+    pred = ensemble_predict(winner, model, counter, active, crop_model, te, columns)
     if not np.isfinite(pred).all():
         raise ValueError("Non-finite submission scores")
     if not test.id.is_unique or test.id.isna().any() or len(pred) != len(test):

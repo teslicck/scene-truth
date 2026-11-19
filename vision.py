@@ -50,6 +50,7 @@ def color_logits(hsv):
 
 def describe(rgb, hsv, mask, x0, y0):
     h, w = mask.shape
+    height, width = rgb.shape[:2]
     y, x = np.nonzero(mask)
     pixels = rgb[y + y0, x + x0]
     hs = hsv[y + y0, x + x0]
@@ -62,12 +63,12 @@ def describe(rgb, hsv, mask, x0, y0):
     )
     prior = color_logits((hue, np.median(bright[:, 1]), np.median(bright[:, 2])))
     geom = [
-        (x.mean() + x0 + 0.5) / SIZE,
-        (y.mean() + y0 + 0.5) / SIZE,
-        (y0 + h) / SIZE,
-        w / SIZE,
-        h / SIZE,
-        len(x) / SIZE**2,
+        (x.mean() + x0 + 0.5) / width,
+        (y.mean() + y0 + 0.5) / height,
+        (y0 + h) / height,
+        w / width,
+        h / height,
+        len(x) / (width * height),
     ]
     appearance = [
         *pixels.mean(0),

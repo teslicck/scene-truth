@@ -55,43 +55,7 @@ def distinct_binding_probability(first, second, both):
     return success
 
 
-class Grounder(nn.Module):
-    def __init__(self, vocab_size, types, width=80):
-        super().__init__()
-        self.obj = nn.Sequential(
-            nn.Linear(OBJECT_DIM, width),
-            nn.LayerNorm(width),
-            nn.GELU(),
-            nn.Linear(width, width),
-            nn.GELU(),
-        )
-        self.concepts = nn.Linear(width, len(CONCEPTS))
-        self.present = nn.Linear(width, 1)
-        nn.init.constant_(self.present.bias, 2.0)
-        self.pair_adjust = nn.Sequential(nn.Linear(12, 32), nn.GELU(), nn.Linear(32, 3))
-        nn.init.zeros_(self.pair_adjust[-1].weight)
-        nn.init.zeros_(self.pair_adjust[-1].bias)
-        self.grid = nn.Sequential(
-            nn.Linear(GRID_DIM, width), nn.LayerNorm(width), nn.GELU(), nn.Linear(width, width)
-        )
-        self.embed = nn.Embedding(vocab_size, 64, padding_idx=0)
-        self.text = nn.GRU(64, width // 2, batch_first=True, bidirectional=True)
-        self.operation_embed = nn.Embedding(len(OPS), 16)
-        self.question = nn.Sequential(nn.Linear(width * 2 + 16, width), nn.LayerNorm(width), nn.GELU())
-        self.read = nn.Linear(width, width * 2)
-        self.refine = nn.Linear(width * 2, width)
-        self.answer = nn.Sequential(
-            nn.Linear(width * 4 + 17, width * 2),
-            nn.LayerNorm(width * 2),
-            nn.GELU(),
-            nn.Dropout(0.12),
-            nn.Linear(width * 2, 1),
-        )
-        self.logic_weight = nn.Linear(width + 13, 1)
-        nn.init.zeros_(self.logic_weight.weight)
-        nn.init.zeros_(self.logic_weight.bias)
-        self.group_sizes = [len(g.split()) for g in GROUPS]
-
+class ProgramExecutor(nn.Module):
     def membership(self, probabilities, attrs):
         # Alternative values within the same attribute group are mutually exclusive.
         score = torch.ones_like(probabilities[:, :, 0])
@@ -102,7 +66,8 @@ class Grounder(nn.Module):
             score = score * torch.where(chosen.sum(1, keepdim=True) == 0, 1.0, factor)
         return score
 
-    def execute(self, raw, features, valid, program, existence=None, count_details=False):
+    def execute(self, raw, features, valid, program, existence=None, count_details=False,
+                depth_order=None, return_probability=False):
         op, k, rel, pos = program[:, :4].unbind(1)
         a, b = program[:, 5:].float().chunk(2, 1)
         raw_logits = self.concepts(features)
@@ -116,10 +81,13 @@ class Grounder(nn.Module):
         x, y, foot = loc[:, :, 0], loc[:, :, 1], loc[:, :, 2]
         loc_a, loc_b = loc[:, :, None, :], loc[:, None, :, :]
         delta = loc_a - loc_b
-        correction = self.pair_adjust(torch.cat([delta, (loc_a + loc_b) * 0.5], -1))
         dx, dy, depth = -24 * delta[:, :, :, 0], -24 * delta[:, :, :, 1], 24 * delta[:, :, :, 2]
-        # Antisymmetry keeps inverse relations consistent as camera geometry is learned.
-        cx, cy, cz = ((correction - correction.transpose(1, 2)) * 0.5).unbind(-1)
+        if depth_order is None:
+            correction = self.pair_adjust(torch.cat([delta, (loc_a + loc_b) * 0.5], -1))
+            cx, cy, cz = ((correction - correction.transpose(1, 2)) * 0.5).unbind(-1)
+        else:
+            cx = cy = cz = 0
+            depth = 24 * (depth_order[:, :, None] - depth_order[:, None, :])
         directions = torch.stack([dx + cx, -dx - cx, depth + cz, -depth - cz, dy + cy, -dy - cy], -1)
         which = (rel - 1).clamp_min(0)[:, None, None, None].expand(-1, first.size(1), first.size(1), 1)
         pair = directions.gather(-1, which).squeeze(-1).sigmoid()
@@ -171,6 +139,8 @@ class Grounder(nn.Module):
         if binding_rows.numel():
             binding = distinct_binding_probability(first[binding_rows], second[binding_rows], both[binding_rows])
             answer = answer.index_copy(0, binding_rows, binding)
+        if return_probability:
+            return answer, mass
         evidence = []
         for weights in (first, second):
             total = weights.sum(1)
@@ -192,6 +162,44 @@ class Grounder(nn.Module):
             ]
         )
         return torch.logit(answer.clamp(1e-5, 1 - 1e-5)), torch.stack(evidence, 1)
+
+
+class Grounder(ProgramExecutor):
+    def __init__(self, vocab_size, types, width=80):
+        super().__init__()
+        self.obj = nn.Sequential(
+            nn.Linear(OBJECT_DIM, width),
+            nn.LayerNorm(width),
+            nn.GELU(),
+            nn.Linear(width, width),
+            nn.GELU(),
+        )
+        self.concepts = nn.Linear(width, len(CONCEPTS))
+        self.present = nn.Linear(width, 1)
+        nn.init.constant_(self.present.bias, 2.0)
+        self.pair_adjust = nn.Sequential(nn.Linear(12, 32), nn.GELU(), nn.Linear(32, 3))
+        nn.init.zeros_(self.pair_adjust[-1].weight)
+        nn.init.zeros_(self.pair_adjust[-1].bias)
+        self.grid = nn.Sequential(
+            nn.Linear(GRID_DIM, width), nn.LayerNorm(width), nn.GELU(), nn.Linear(width, width)
+        )
+        self.embed = nn.Embedding(vocab_size, 64, padding_idx=0)
+        self.text = nn.GRU(64, width // 2, batch_first=True, bidirectional=True)
+        self.operation_embed = nn.Embedding(len(OPS), 16)
+        self.question = nn.Sequential(nn.Linear(width * 2 + 16, width), nn.LayerNorm(width), nn.GELU())
+        self.read = nn.Linear(width, width * 2)
+        self.refine = nn.Linear(width * 2, width)
+        self.answer = nn.Sequential(
+            nn.Linear(width * 4 + 17, width * 2),
+            nn.LayerNorm(width * 2),
+            nn.GELU(),
+            nn.Dropout(0.12),
+            nn.Linear(width * 2, 1),
+        )
+        self.logic_weight = nn.Linear(width + 13, 1)
+        nn.init.zeros_(self.logic_weight.weight)
+        nn.init.zeros_(self.logic_weight.bias)
+        self.group_sizes = [len(g.split()) for g in GROUPS]
 
     @staticmethod
     def attend(keys, query, valid):

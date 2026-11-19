@@ -1,19 +1,18 @@
-"""Experiment 008. Two ConvNeXt resolutions with fixed category-dependent blending."""
+"""Experiment 009: image-only scene hypotheses with weakly supervised symbolic execution."""
 
+import os
 from time import perf_counter
 
 START = perf_counter()
-import os
-from copy import deepcopy
-
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+from collections import defaultdict
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import platform
 import random
-import shutil
-import tempfile
 import uuid
 
 import numpy as np
@@ -21,348 +20,334 @@ import pandas as pd
 import PIL
 import scipy
 import sklearn
-from scipy.special import expit
-from sklearn.metrics import roc_auc_score, accuracy_score, log_loss
 import torch
-import torchvision
 from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
 
-from counter import CountCache, combine, counter_predictions, fit_counter
-from semantics import OPS
-from augment import count_examples, mirror_caption
-from patch_objects import IMAGE_SIDE, PATCH_SIDE, PatchGrounder, PatchView
-from scene_data import ImageFiles, Split, find_root, schema, training_vocabulary
-from slots import FREE_SLOTS, SLOT_STEPS, SlotGrounder, image_encoder
-from vision import SIZE, MAX_OBJECTS
-
-EXP = "008-multiscale-routed-ensemble"
-SEED, SCENES_PER_BATCH, LR = 42, 32, 0.0008
-SECOND_SIZE, SECOND_SEED = 224, 314
-TAIL_LR = 0.000025
-PATCH_SEED = 137
-MAX_EPOCHS = int(os.environ.get("SCENE_EPOCHS", "42"))
-PATIENCE = 8
+from augment import mirror_caption
+from run_outputs import metrics, write_submission
+from scene_data import ImageFiles, find_root, schema, training_vocabulary
+from semantics import OPS, clean, encode
+from world_centers import fit_centers, propose_centers
+from world_model import WorldModel, pack_scenes
+from world_regions import extract_worlds
 
 
-def metrics(y, p):
-    if not len(y):
-        return {"n": 0, "auc": None}
-    p = np.asarray(p, dtype=np.float64)
-    return dict(
-        n=len(y),
-        positives=int(y.sum()),
-        auc=float(roc_auc_score(y, p)) if np.unique(y).size == 2 else None,
-        accuracy=float(accuracy_score(y, p >= 0.5)),
-        log_loss=float(log_loss(y, p, labels=[0, 1])),
-        score_std=float(p.std()),
-    )
+def resolve_paths(frame, columns, files, split):
+    if frame[[columns["image"], columns["caption"]]].isna().any().any():
+        raise ValueError(f"Missing images/captions in {split}")
+    return [files.locate(str(v), split).resolve() for v in frame[columns["image"]]]
+
+
+class SceneRows:
+    def __init__(self, frame, paths, columns, center, vocab, device, split):
+        self.device = device
+        self.paths = list(dict.fromkeys(paths))
+        scene_id = {p: i for i, p in enumerate(self.paths)}
+        self.groups = [[] for _ in self.paths]
+        for row, p in enumerate(paths):
+            self.groups[scene_id[p]].append(row)
+        self.frame = frame.reset_index(drop=True)
+        self.scenes = []
+        for path, peaks in zip(self.paths, propose_centers(center, self.paths, device)):
+            self.scenes.append(extract_worlds(path, peaks))
+            if len(self.scenes) % 500 == 0:
+                print(split, "parsed scenes", len(self.scenes), flush=True)
+        self.programs, self.tokens = [], []
+        captions = self.frame[columns["caption"]].tolist()
+        for texts in [captions, [mirror_caption(t) for t in captions]]:
+            self.programs.append(torch.tensor([encode(t) for t in texts], device=device))
+            self.tokens.append(
+                pad_sequence(
+                    [torch.tensor([vocab.get(w, 1) for w in clean(t).split()] or [1]) for t in texts],
+                    batch_first=True,
+                ).to(device)
+            )
+        self.y = None
+        self.constraints = {}
+        self.unique = np.ones(len(frame), dtype=bool)
+        if split != "test":
+            labels = self.frame[columns["label"]].to_numpy(dtype=np.float64)
+            if not np.isin(labels, [0, 1]).all():
+                raise ValueError(f"Invalid binary labels in {split}")
+            self.y = torch.tensor(labels, device=device)
+            programs = self.programs[0].cpu().tolist()
+            for rows in self.groups:
+                seen, count_sets = set(), defaultdict(list)
+                for r in rows:
+                    op, k, *attrs = programs[r]
+                    key = (tuple(programs[r]) if op else clean(captions[r]), int(labels[r]))
+                    self.unique[r] = key not in seen
+                    seen.add(key)
+                    if self.unique[r] and OPS[op] in ("exists", "exact", "ge", "le"):
+                        count_sets[tuple(attrs)].append((r, OPS[op], k, bool(labels[r])))
+                for group in count_sets.values():
+                    if len(group) > 1:
+                        self.constraints[group[0][0]] = group
+
+    def batches(self, batch_size, rng=None):
+        order = np.arange(len(self.groups)) if rng is None else rng.permutation(len(self.groups))
+        for start in range(0, len(order), batch_size):
+            ids = order[start : start + batch_size]
+            rows = np.concatenate([self.groups[i] for i in ids]).astype(np.int64)
+            lookup = np.repeat(np.arange(len(ids)), [len(self.groups[i]) for i in ids])
+            packed = pack_scenes([self.scenes[i] for i in ids], self.device)
+            yield rows, torch.as_tensor(lookup, device=self.device), packed
+
+    def summary(self):
+        return dict(
+            rows=len(self.frame),
+            images=len(self.paths),
+            grammar_coverage=(self.programs[0][:, 0] != 0).float().mean().item(),
+            ambiguous_images=sum(any(len(g) > 1 for g in s.groups) for s in self.scenes),
+            empty_images=sum(not s.patches for s in self.scenes),
+            max_candidates=max(map(lambda s: len(s.patches), self.scenes)),
+        )
+
+
+def joint_count_loss(data, rows, mass):
+    values = np.arange(mass.shape[1])
+    positions, allowed = [], []
+    for pos, row in enumerate(rows):
+        group = data.constraints.get(row)
+        if group:
+            mask = np.ones(len(values), bool)
+            for _, op, k, label in group:
+                event = {"exists": values > 0, "exact": values == k, "ge": values >= k, "le": values <= k}[op]
+                mask &= event if label else ~event
+            if mask.any():
+                positions.append(pos)
+                allowed.append(mask)
+    if not positions:
+        return mass.new_zeros(())
+    ok = torch.as_tensor(np.stack(allowed), device=mass.device)
+    return -(mass[positions] * ok).sum(1).clamp_min(1e-12).log().mean()
+
+
+def fit_epoch(model, data, opt, batch_size, rng, epoch):
+    model.train()
+    losses = []
+    for rows, lookup, packed in data.batches(batch_size, rng):
+        mirror = int(rng.random() < 0.5)
+        prog = data.programs[mirror][rows]
+        pred, per_world, w, mass, recon, backup = model(
+            packed, lookup, prog, data.tokens[mirror][rows], bool(mirror)
+        )
+        y = data.y[rows]
+        unique = torch.as_tensor(data.unique[rows], device=y.device)
+        # Start with existence and plain counts, retaining a gradient for other captions.
+        basic = (prog[:, 0] >= OPS.index("exists")) & (prog[:, 0] <= OPS.index("le")) & (prog[:, 2] == 0)
+        row_weight = unique * (torch.where(basic, 1.0, 0.35) if epoch < 3 else 1.0)
+        loss = (
+            F.binary_cross_entropy(pred, y, reduction="none") * row_weight
+        ).sum() / row_weight.sum().clamp_min(1)
+        # Training-only posterior: observed statements identify useful visual parses.
+        # Compute each scene's evidence from its own distinct original captions.
+        with torch.no_grad():
+            log_likelihood = torch.where(y[:, None] > 0, per_world.log(), torch.log1p(-per_world))
+            joint = torch.stack(
+                [(log_likelihood[lookup == i] * unique[lookup == i, None]).sum(0) for i in range(len(w))]
+            )
+            posterior = (w.clamp_min(1e-300).log().masked_fill(w == 0, -torch.inf) + joint).softmax(-1)
+        teacher = -(posterior * w.clamp_min(1e-300).log()).sum(1).mean()
+        logit = torch.logit(pred)
+        pos, neg = logit[(y == 1) & unique], logit[(y == 0) & unique]
+        rank = (
+            F.softplus(neg[None, :] - pos[:, None]).mean()
+            if pos.numel() and neg.numel()
+            else pred.new_zeros(())
+        )
+        loss = (
+            loss
+            + 0.25 * teacher
+            + 0.2 * rank
+            + 0.25 * joint_count_loss(data, rows, mass)
+            + 0.4 * recon
+            + 0.12 * F.binary_cross_entropy(backup, y)
+        )
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 4.0, error_if_nonfinite=True)
+        opt.step()
+        losses.append(loss.detach())
+    return torch.stack(losses).mean().item()
 
 
 @torch.inference_mode()
-def predict(model, data, swap=False, indices=None, logits=False):
+def evaluate(model, data, batch_size, diagnose=False):
     model.eval()
-    predictions = np.empty((len(data.frame) if indices is None else len(indices), 3), dtype=np.float64)
-    batches = data.batches(SCENES_PER_BATCH) if indices is None else indices.split(SCENES_PER_BATCH)
-    offset = 0
-    for ix in batches:
-        scores, _ = model(*data.inputs(ix, swap=swap))
-        values = torch.stack(scores, 1).double()
-        probabilities = (values if logits else values.sigmoid()).cpu().numpy()
-        rows = ix.cpu().numpy() if indices is None else slice(offset, offset + len(ix))
-        predictions[rows] = probabilities
-        offset += len(ix)
+    predictions = np.empty((len(data.frame), 3 if diagnose else 2), np.float64)
+    for rows, lookup, packed in data.batches(batch_size):
+        pred, per_world, weights, *_ = model(packed, lookup, data.programs[0][rows], data.tokens[0][rows])
+        # topk returns worlds in descending visual score, including the top-1 ablation.
+        predictions[rows, :2] = torch.stack((pred, per_world[:, 0]), 1).cpu().numpy()
+        if diagnose:
+            # Upper diagnostic on the development split only; these scores never select checkpoints.
+            labels = data.y[rows]
+            likelihood = torch.where(labels[:, None] > 0, per_world.log(), torch.log1p(-per_world))
+            for i, prior in enumerate(weights):
+                use = lookup == i
+                best = likelihood[use].sum(0).masked_fill(prior == 0, -torch.inf).argmax()
+                predictions[rows[use.cpu().numpy()], 2] = per_world[use, best].cpu().numpy()
     if not np.isfinite(predictions).all():
-        raise ValueError("Non-finite predictions")
+        raise ValueError("Non-finite model output")
     return predictions
 
 
-def objective(model, tr, ix, mirror=False):
-    inputs = tr.inputs(ix, mirror=True) if mirror else tr.inputs(ix)
-    (fused, logic, direct), reconstruction = model(*inputs)
-    y = tr.y[ix]
-    supervised = F.binary_cross_entropy_with_logits(fused, y)
-    mask = (inputs[-1][:, 0] != 0).float()
-    auxiliary = (
-        F.binary_cross_entropy_with_logits(logic, y, reduction="none") * mask
-    ).sum() / mask.sum().clamp_min(1)
-    # Both labels are observed training labels. Each validation/test row is scored independently.
-    scenes, types = tr.scenes[ix], tr.types[ix]
-    pairs = (
-        (scenes[:, None] == scenes[None, :])
-        & (types[:, None] == types[None, :])
-        & (y[:, None] > y[None, :])
-    )
-    rank = (F.softplus(fused[None, :] - fused[:, None]) * pairs).sum() / pairs.sum().clamp_min(1)
-    loss = (
-        supervised
-        + 0.35 * auxiliary
-        + 0.20 * F.binary_cross_entropy_with_logits(direct, y)
-        + 0.30 * rank
-        + 0.45 * reconstruction
-    )
-    return loss, reconstruction.detach()
-
-
-def fit_member(model, tr, va, rng, name, deadline):
-    tune_backbone = isinstance(model, SlotGrounder)
-    groups = model.parameters()
-    if tune_backbone:
-        groups = [{"params": [p for key, p in model.named_parameters() if not key.startswith("tail.")]},
-                  {"params": model.tail.parameters(), "lr": TAIL_LR}]
-    opt = torch.optim.AdamW(groups, lr=LR, weight_decay=0.001)
-    schedule = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        opt, mode="max", factor=0.5, patience=2, threshold=0.0001, threshold_mode="abs"
-    )
-    history = []
-    best_auc, best_epoch = -1.0, 0
-    stop = "epoch limit"
-    yval = va.y.cpu().numpy()
-    for epoch in range(1, MAX_EPOCHS + 1):
-        tick = perf_counter()
-        model.train()
-        losses, reconstructions = [], []
-        mirrored_rows = 0
-        for ix in tr.batches(SCENES_PER_BATCH, rng):
-            opt.zero_grad(set_to_none=True)
-            mirror = tune_backbone and rng.random() < 0.5
-            loss, reconstruction = objective(model, tr, ix, mirror)
-            mirrored_rows += len(ix) if mirror else 0
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0, error_if_nonfinite=True)
-            opt.step()
-            losses.append(loss.detach())
-            reconstructions.append(reconstruction)
-        val_probs = predict(model, va)
-        vm = metrics(yval, val_probs[:, 0])
-        record = dict(epoch=epoch, auc=vm["auc"], log_loss=vm["log_loss"],
-                      train_objective=torch.stack(losses).mean().item(),
-                      train_reconstruction=torch.stack(reconstructions).mean().item(),
-                      mirrored_rows=mirrored_rows, lr=opt.param_groups[0]["lr"], seconds=round(perf_counter() - tick, 2))
-        history.append(record)
-        print(name, record, flush=True)
-        if vm["auc"] > best_auc:
-            best_auc, best_epoch, best_probs = vm["auc"], epoch, val_probs
-            best = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        schedule.step(vm["auc"])
-        if epoch - best_epoch >= PATIENCE:
-            stop = "validation patience"
-            break
-        if perf_counter() + record["seconds"] > deadline:
-            stop = "wall clock reserve"
-            break
-    model.load_state_dict(best)
-    return best_probs, dict(history=history, best_epoch=best_epoch, stop_reason=stop)
-
-
-def slot_logits(cache, counter, trained):
-    rows = torch.where(cache.route & (cache.program[:, 2] > 0))[0]
-    special = counter_predictions(counter, cache, rows) if trained else cache.base
-    corrected = combine(cache, special)
-    return cache.base.double().cpu().numpy(), corrected.double().cpu().numpy()
-
-
-def routed_logits(data, columns, small, large, crop):
-    program = data.program.cpu().numpy()
-    binding = program[:, 0] == OPS.index("binding")
-    spatial = (program[:, 2] > 0) & np.isin(program[:, 0], [OPS.index(op) for op in ("exact", "ge", "le")])
-    if columns["type"] in data.frame:
-        categories = data.frame[columns["type"]]
-        known = categories.isin(("attribute", "binding", "comparison", "counting", "negation",
-                                 "position", "spatial", "spatial_counting", "spatial_negation")).to_numpy()
-        binding = np.where(known, categories.eq("binding").fillna(False).to_numpy(dtype=bool), binding)
-        spatial = np.where(known, categories.eq("spatial_counting").fillna(False).to_numpy(dtype=bool), spatial)
-    small_base, small_count = small
-    large_base, large_count = large
-    small_routed = np.where(spatial, small_count, small_base)
-    large_routed = np.where(spatial, large_count, large_base)
-    base_mean = (small_base + large_base) / 2
-    slot_mean = (small_routed + large_routed) / 2
-    scores = {
-        "slots160_base": small_base, "slots224_base": large_base,
-        "slots160_routed": small_routed, "slots224_routed": large_routed,
-        "crop": crop, "dual_base": base_mean, "dual_spatial_counter": slot_mean,
-        "dual_binding_crop": np.where(binding, (base_mean + crop) / 2, base_mean),
-        "ensemble": np.where(binding, (slot_mean + crop) / 2, slot_mean),
-    }
-    return scores, binding, spatial
-
-
-def write_submission(ids, predictions, out, output_dir):
-    scores = np.asarray(predictions, dtype=np.float64)
-    if ids.isna().any() or not ids.is_unique or scores.shape != (len(ids),):
-        raise ValueError("Submission must contain one score per test sample ID")
-    if not np.isfinite(scores).all() or np.any((scores < 0) | (scores > 1)):
-        raise ValueError("Submission scores must be finite probabilities")
-    run_file = out / "final_submission.csv"
-    pd.DataFrame({"id": ids, "label": scores}).to_csv(run_file, index=False)
-    destination = output_dir / "submission.csv"
-    with tempfile.NamedTemporaryFile(dir=output_dir, delete=False) as handle:
-        temporary = Path(handle.name)
-    try:
-        shutil.copyfile(run_file, temporary)
-        temporary.replace(destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    print(f"Kaggle submission: {destination} ({len(scores)} rows)", flush=True)
-    return dict(file=str(destination), run_file=run_file.name, rows=len(scores))
+def ranking_errors(y, p):
+    negatives = np.sort(p[y == 0])
+    left = np.searchsorted(negatives, p[y == 1], side="left")
+    right = np.searchsorted(negatives, p[y == 1], side="right")
+    return dict(inversions=int((len(negatives) - right).sum()), ties=int((right - left).sum()))
 
 
 def main():
-    if MAX_EPOCHS < 1:
-        raise ValueError("SCENE_EPOCHS must be positive")
-    random.seed(SEED)
-    np.random.seed(SEED)
-    torch.manual_seed(SEED)
+    seed = int(os.getenv("SCENE_SEED", "42"))
+    epochs = int(os.getenv("SCENE_EPOCHS", "36"))
+    center_epochs = int(os.getenv("SCENE_CENTER_EPOCHS", "5"))
+    batch_size = int(os.getenv("SCENE_BATCH", "8"))
+    width = int(os.getenv("SCENE_BEAM", "8"))
+    if min(epochs, center_epochs, batch_size, width) < 1:
+        raise ValueError("Epochs, beam width and scene batch size must be positive")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
+    rng = np.random.default_rng(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats()
-    root = Path(os.environ["SCENE_DATA_ROOT"]) if "SCENE_DATA_ROOT" in os.environ else find_root()
-    out = Path(os.environ.get("EXPERIMENT_OUTPUT", "."))
+    out = Path(os.getenv("EXPERIMENT_OUTPUT", "."))
     out.mkdir(parents=True, exist_ok=True)
-    val_file = next(root / n for n in ["val.csv", "validation.csv"] if (root / n).exists())
-    train = pd.read_csv(root / "train.csv")
-    val = pd.read_csv(val_file, dtype={"id": "string"})
-    columns = schema(train)
-    original_rows = len(train)
-    train = count_examples(train, columns)
-    captions = train[columns["caption"]].tolist()
-    vocab = training_vocabulary(captions + [mirror_caption(text) for text in captions])
-    types = {name: i + 1 for i, name in enumerate(sorted(train[columns["type"]].unique()))}
-    files = ImageFiles(root)
-    encoder, tail = image_encoder(device)
-    tr = Split(train, "train", columns, files, vocab, types, device, encoder)
-    va = Split(val, "val", columns, files, vocab, types, device, encoder)
+    root = Path(os.environ["SCENE_DATA_ROOT"]) if "SCENE_DATA_ROOT" in os.environ else find_root()
+    train = pd.read_csv(root / "train.csv", dtype={"id": "string"})
+    val_path = next(root / n for n in ("val.csv", "validation.csv") if (root / n).exists())
+    val = pd.read_csv(val_path, dtype={"id": "string"})
+    cols, files = schema(train), ImageFiles(root)
+    paths = resolve_paths(train, cols, files, "train")
+    val_paths = resolve_paths(val, cols, files, "val")
+    unique_paths = list(dict.fromkeys(paths))
+    if set(paths) & set(val_paths) or len(unique_paths) < 2:
+        raise ValueError("Need disjoint train/val images and at least two training scenes")
+    holdout_ids = rng.permutation(len(unique_paths))[: max(1, round(0.08 * len(unique_paths)))]
+    holdout = {unique_paths[i] for i in holdout_ids}
+    inside = np.array([p not in holdout for p in paths])
+    train_paths = [p for p in paths if p not in holdout]
+    dev_paths = [p for p in paths if p in holdout]
+    texts = train.loc[inside, cols["caption"]].tolist()
+    vocab = training_vocabulary(texts + [mirror_caption(t) for t in texts])
+    print(
+        "009 scene hypotheses:",
+        device,
+        "train images",
+        len(unique_paths) - len(holdout),
+        "development",
+        len(holdout),
+        flush=True,
+    )
+    center = fit_centers(list(dict.fromkeys(train_paths)), device, center_epochs, rng)
+    tr = SceneRows(train.loc[inside], train_paths, cols, center, vocab, device, "train")
+    dev = SceneRows(train.loc[~inside], dev_paths, cols, center, vocab, device, "development")
+    model = WorldModel(len(vocab) + 2, width).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0008, weight_decay=0.001)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", patience=2, factor=0.5)
+    best, best_epoch, best_state, history = -np.inf, 0, None, []
+    for epoch in range(1, epochs + 1):
+        tick = perf_counter()
+        loss = fit_epoch(model, tr, optimizer, batch_size, rng, epoch)
+        pred = evaluate(model, dev, batch_size)[:, 0]
+        result = metrics(dev.y.cpu().numpy(), pred)
+        score = result["auc"] if result["auc"] is not None else -result["log_loss"]
+        history.append(
+            dict(epoch=epoch, train_loss=loss, development=result, seconds=round(perf_counter() - tick, 2))
+        )
+        print(history[-1], flush=True)
+        scheduler.step(score)
+        if score > best:
+            best, best_epoch, best_state = score, epoch, deepcopy(model.state_dict())
+        if epoch - best_epoch >= 8:
+            break
+    model.load_state_dict(best_state)
+    torch.save(
+        {
+            "world_model": {k: v.detach().cpu() for k, v in best_state.items()},
+            "center_model": {k: v.detach().cpu() for k, v in center.state_dict().items()},
+            "vocabulary": vocab,
+            "beam_width": width,
+            "seed": seed,
+            "best_epoch": best_epoch,
+        },
+        out / "best_model.pt",
+    )
+    dev_result = evaluate(model, dev, batch_size, diagnose=True)
+    dev_comparison = {
+        name: metrics(dev.y.cpu().numpy(), dev_result[:, i])
+        for i, name in enumerate(("mixture", "visual_top1", "label_selected_world_diagnostic"))
+    }
+    train_stats, dev_stats = tr.summary(), dev.summary()
+    del tr, dev, best_state
+    va = SceneRows(val, val_paths, cols, center, vocab, device, "val")
+    scores = evaluate(model, va, batch_size)
+    val_stats = va.summary()
     yval = va.y.cpu().numpy()
+    validation = metrics(yval, scores[:, 0])
+    cols_out = [k for k in ("id", cols["image"], cols["type"], cols["label"]) if k in val]
+    rows = val[cols_out].copy()
+    for i, name in enumerate(("mixture", "top1")):
+        rows[f"logit_{name}"] = np.log(scores[:, i]) - np.log1p(-scores[:, i])
+    rows.to_csv(out / "validation_logits.csv", index=False)
+    by_type = {
+        str(k): metrics(yval[ix], scores[ix, 0]) for k, ix in val.groupby(cols["type"]).indices.items()
+    }
+    del va
+    test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
+    te = SceneRows(test, resolve_paths(test, cols, files, "test"), cols, center, vocab, device, "test")
+    result = evaluate(model, te, batch_size)[:, 0]
+    kaggle_work = Path("/kaggle/working")
+    submission = write_submission(test.id, result, out, kaggle_work if kaggle_work.is_dir() else out)
+    elapsed = perf_counter() - START
     report = dict(
-        experiment=EXP,
-        code_commit=os.environ.get("EXPERIMENT_COMMIT"),
+        experiment="009-scene-hypotheses",
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
-        architecture="Independent 160px/224px ConvNeXt-Tiny slot models, spatial-only count specialists, binding-only crop CNN",
-        tail_learning_rate=TAIL_LR,
-        augmentation=dict(original_train_rows=original_rows, derived_count_rows=len(train) - original_rows,
-                          mirror_probability_slots=0.5),
-        fit_split="train",
-        selection="Checkpoint selection on validation. Submission always uses the predefined category-dependent ensemble.",
-        scenes_per_batch=SCENES_PER_BATCH,
-        seed=SEED,
-        learning_rate=LR,
-        max_epochs=MAX_EPOCHS,
-        patience=PATIENCE,
-        image_size=SIZE,
-        max_regions=MAX_OBJECTS,
-        free_object_slots=FREE_SLOTS,
-        slot_iterations=SLOT_STEPS,
-        backbone_weights="local state dict" if os.environ.get("SCENE_CONVNEXT_WEIGHTS") else "ConvNeXt_Tiny_Weights.IMAGENET1K_V1",
-        validation_file=val_file.name,
-        columns=columns,
-        train_data=tr.summary(columns, True),
-        val_data=va.summary(columns),
-        shared_train_val_image_paths=len(set(tr.paths) & set(va.paths)),
+        code_commit=os.getenv("EXPERIMENT_COMMIT"),
+        architecture="RGB proposals + learned centers, ranked local layouts and symbolic world mixture",
+        fit_split="train excluding 8% development scenes",
+        seed=seed,
+        beam_width=width,
+        scenes_per_batch=batch_size,
+        max_epochs=epochs,
+        center_epochs=center_epochs,
+        learning_rate=0.0008,
+        best_epoch=best_epoch,
+        history=history,
+        train_data=train_stats,
+        development_data=dev_stats,
+        development_world_comparison=dev_comparison,
+        val_data=val_stats,
+        shared_train_val_image_paths=0,
+        validation=validation,
+        top1_validation=metrics(yval, scores[:, 1]),
+        by_type=by_type,
+        validation_ranking_errors=ranking_errors(yval, scores[:, 0]),
+        validation_logits_file="validation_logits.csv",
+        checkpoint_file="best_model.pt",
+        submission=submission,
+        runtime_seconds=round(elapsed, 2),
+        within_50_minutes=elapsed <= 3000,
         device=torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
+        peak_vram_mib=torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None,
         versions=dict(
             python=platform.python_version(),
             torch=str(torch.__version__),
-            torchvision=str(torchvision.__version__),
             numpy=np.__version__,
             pandas=pd.__version__,
-            sklearn=sklearn.__version__,
             pillow=PIL.__version__,
             scipy=scipy.__version__,
+            sklearn=sklearn.__version__,
         ),
     )
-    report["preparation_seconds"] = round(perf_counter() - START, 2)
-    members = []
-    val_slots = []
-    report["slot_members"] = {}
-    for image_size, seed, fit_minutes, counter_minutes in [(SIZE, SEED, 14, 16), (SECOND_SIZE, SECOND_SEED, 30, 32)]:
-        if image_size != SIZE:
-            tr.banks.clear()
-            va.banks.clear()
-            tr.load_resolution(encoder, device, image_size)
-            va.load_resolution(encoder, device, image_size)
-        torch.manual_seed(seed)
-        model = SlotGrounder(len(vocab) + 2, len(types) + 1, deepcopy(tail), image_size=image_size).to(device)
-        _, history = fit_member(model, tr, va, np.random.default_rng(seed), f"slots {image_size}", START + fit_minutes * 60)
-        counter, cache, counter_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS),
-                                                    START + counter_minutes * 60, spatial_only=True)
-        trained = counter_report["best_epoch"] > 0
-        counter_report["improved_validation_auc"] = counter_report.pop("use_specialist")
-        val_slots.append(slot_logits(cache, counter, trained))
-        members.append((image_size, model, counter, trained))
-        report["slot_members"][str(image_size)] = dict(seed=seed, feature_side=model.side, **history,
-                                                      counter=counter_report, counter_applied_to_spatial=trained)
-        del cache
-    tr.banks.clear()
-    va.banks.clear()
-    tick = perf_counter()
-    crop_train, crop_val = PatchView(tr), PatchView(va)
-    crop_prep = perf_counter() - tick
-    torch.manual_seed(PATCH_SEED)
-    crop_model = PatchGrounder(len(vocab) + 2, len(types) + 1).to(device)
-    _, crop_history = fit_member(crop_model, crop_train, crop_val, np.random.default_rng(PATCH_SEED),
-                                 "crop CNN", START + 42 * 60)
-    crop_val_logits = predict(crop_model, crop_val, logits=True)[:, 0]
-    report["crop_model"] = dict(**crop_history, seed=PATCH_SEED, image_size=IMAGE_SIDE, patch_size=PATCH_SIDE,
-                                preparation_seconds=round(crop_prep, 2))
-    del crop_train, crop_val, tr
-
-    scores, binding, spatial = routed_logits(va, columns, *val_slots, crop_val_logits)
-    probabilities = {name: expit(values) for name, values in scores.items()}
-    report["ensemble"] = dict(selected="ensemble", binding_rows=int(binding.sum()), spatial_count_rows=int(spatial.sum()),
-                              validation={name: metrics(yval, p) for name, p in probabilities.items()})
-    report["validation"] = report["ensemble"]["validation"]["ensemble"]
-    report["by_type"] = {
-        str(name): dict(**metrics(yval[rows], probabilities["ensemble"][rows]),
-                        model_auc={key: metrics(yval[rows], p[rows])["auc"] for key, p in probabilities.items()})
-        for name, rows in val.groupby(columns["type"]).indices.items()
-    }
-    pairs = val[["id", columns["image"], columns["type"], columns["label"]]].copy()
-    for name, values in scores.items():
-        pairs[f"logit_{name}"] = values
-    pairs.to_csv(out / "validation_logits.csv", index=False)
-    report["validation_logits_file"] = "validation_logits.csv"
-    # Resample whole scenes to preserve dependence between captions from the same image.
-    bootstrap = np.random.default_rng(SEED)
-    deltas = []
-    for _ in range(200):
-        sampled = bootstrap.integers(len(va.groups), size=len(va.groups))
-        rows = np.concatenate([va.groups[index] for index in sampled])
-        if np.unique(yval[rows]).size == 2:
-            deltas.append(roc_auc_score(yval[rows], scores["ensemble"][rows])
-                          - roc_auc_score(yval[rows], scores["slots160_routed"][rows]))
-    report["auc_delta_vs_160_spatial"] = dict(
-        estimate=report["validation"]["auc"] - report["ensemble"]["validation"]["slots160_routed"]["auc"],
-        bootstrap_scenes_95pct=np.quantile(deltas, [0.025, 0.975]).tolist() if deltas else None,
-        replicates=len(deltas))
-    del va
-    test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
-    te = Split(test, "test", columns, files, vocab, types, device, encoder)
-    test_slots = []
-    for image_size, model, counter, trained in members:
-        if image_size != SIZE:
-            te.load_resolution(encoder, device, image_size)
-        cache = CountCache(model, te, columns)
-        test_slots.append(slot_logits(cache, counter, trained))
-        del cache
-    te.banks.clear()
-    test_crop = predict(crop_model, PatchView(te), logits=True)[:, 0]
-    test_scores, binding, spatial = routed_logits(te, columns, *test_slots, test_crop)
-    pred = expit(test_scores["ensemble"])
-    report["submission_input"] = dict(category_column_present=columns["type"] in test,
-                                      binding_rows=int(binding.sum()), spatial_count_rows=int(spatial.sum()))
-    kaggle_working = Path("/kaggle/working")
-    report["submission"] = write_submission(test.id, pred, out, kaggle_working if kaggle_working.is_dir() else out)
-    elapsed = perf_counter() - START
-    report.update(
-        runtime_seconds=round(elapsed, 2),
-        within_50_minutes=elapsed <= 3000,
-        peak_vram_mib=torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None,
-    )
     (out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf8")
-    print(out / "report.json", report["validation"], "seconds:", round(elapsed), flush=True)
+    print("009 validation", validation, "seconds", round(elapsed), "output", out, flush=True)
 
 
 if __name__ == "__main__":

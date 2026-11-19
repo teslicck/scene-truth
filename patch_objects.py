@@ -93,7 +93,7 @@ class PatchGrounder(Grounder):
             layers.extend((nn.Conv2d(channels, output, 3, stride=2, padding=1, bias=False),
                            nn.GroupNorm(8, output), nn.GELU()))
             channels = output
-        self.cnn = nn.Sequential(*layers, nn.AdaptiveAvgPool2d(2), nn.Flatten(), nn.Linear(256, width))
+        self.cnn = nn.Sequential(*layers, nn.AvgPool2d(kernel_size=2, stride=2), nn.Flatten(), nn.Linear(256, width))
         self.norm = nn.LayerNorm(width)
         self.context = nn.MultiheadAttention(width, 4, batch_first=True)
 

@@ -1,4 +1,4 @@
-"""Frozen multiscale image features and caption-independent object slots."""
+"""Partially fine-tuned ConvNeXt and caption-independent object slots."""
 
 import math
 import os
@@ -28,43 +28,42 @@ def image_encoder(device):
         model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
     else:
         model = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1, progress=True)
-    return nn.ModuleList([model.features[:4], model.features[4:6]]).eval().requires_grad_(False).to(device)
+    prefix = nn.Sequential(model.features[:4], model.features[4], model.features[5][:-3])
+    return prefix.eval().requires_grad_(False).to(device), model.features[5][-3:].to(device)
 
 
 @torch.no_grad()
-def cache_features(paths, encoder, device, name):
-    cache_shape = (len(paths), FEATURE_CHANNELS, FEATURE_SIDE, FEATURE_SIDE)
-    cache_bytes = math.prod(cache_shape) * 2
-    on_gpu = device.type == "cuda" and cache_bytes < torch.cuda.mem_get_info(device)[0] * 0.25
-    storage = device if on_gpu else torch.device("cpu")
-    features = torch.empty(cache_shape, dtype=torch.float16, device=storage)
-    pixels = torch.empty((len(paths), 3, FEATURE_SIDE, FEATURE_SIDE), dtype=torch.float32, device=storage)
+def cache_features(paths, encoder, device, name, mirror=False):
+    # Keep each resolution native. Only the frozen prefix is cached.
+    shallow_bank = torch.empty(len(paths), 192, FEATURE_SIDE, FEATURE_SIDE, dtype=torch.float16)
+    deep_bank = torch.empty(len(paths), 384, FEATURE_SIDE // 2, FEATURE_SIDE // 2, dtype=torch.float16)
+    pixels = torch.empty(len(paths), 3, FEATURE_SIDE, FEATURE_SIDE)
     mean = torch.tensor([0.485, 0.456, 0.406], device=device)[None, :, None, None]
     std = torch.tensor([0.229, 0.224, 0.225], device=device)[None, :, None, None]
-    batch_size = 48
-    for start in range(0, len(paths), batch_size):
+    for start in range(0, len(paths), 48):
         images = []
-        for path in paths[start : start + batch_size]:
+        for path in paths[start : start + 48]:
             with Image.open(path) as source:
                 image = source.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR)
                 images.append(np.asarray(image))
         rgb = torch.from_numpy(np.stack(images)).to(device).permute(0, 3, 1, 2).float() / 255
+        if mirror:
+            rgb = rgb.flip((-1,))
         with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
             shallow = encoder[0]((rgb - mean) / std)
-            deep = encoder[1](shallow)
-        deep = F.interpolate(deep.float(), shallow.shape[-2:], mode="bilinear", align_corners=False)
+            deep = encoder[2](encoder[1](shallow))
         end = start + len(images)
-        features[start:end, :shallow.size(1)].copy_(shallow)
-        features[start:end, shallow.size(1):].copy_(deep)
+        shallow_bank[start:end].copy_(shallow)
+        deep_bank[start:end].copy_(deep)
         pixels[start:end].copy_(F.avg_pool2d(rgb, 8))
-        if start == 0 or end // 1000 != start // 1000:
-            print(f"{name}: cached ConvNeXt-Tiny features {end}/{len(paths)}", flush=True)
-    return features, pixels
+    print(f"{name}: cached {len(paths)} scenes (mirror={mirror})", flush=True)
+    return shallow_bank, deep_bank, pixels
 
 
 class SlotGrounder(Grounder):
-    def __init__(self, vocab_size, types, width=96):
+    def __init__(self, vocab_size, types, tail, width=96):
         super().__init__(vocab_size, types, width)
+        self.tail = tail
         coordinates = (torch.arange(FEATURE_SIDE, dtype=torch.float32) + 0.5) / FEATURE_SIDE
         yy, xx = torch.meshgrid(coordinates, coordinates, indexing="ij")
         self.register_buffer("xy", torch.stack((xx, yy), -1).reshape(-1, 2))
@@ -81,6 +80,10 @@ class SlotGrounder(Grounder):
         self.render = nn.Linear(width, 9)
 
     def scenes(self, proposals, grid, maps, pixels, reconstruct, return_masks=False):
+        shallow, deep = maps
+        deep = self.tail(deep.float().contiguous(memory_format=torch.channels_last))
+        deep = deep.repeat_interleave(2, dim=2).repeat_interleave(2, dim=3)
+        maps = torch.cat((shallow.float(), deep), 1)
         scene_count = maps.size(0)
         xy = self.xy.expand(scene_count, -1, -1)
         rgb = pixels.flatten(2).transpose(1, 2)

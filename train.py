@@ -1,4 +1,4 @@
-"""Experiment 006. Compare ConvNeXt-Tiny slots, a region CNN and their ensemble."""
+"""Experiment 007. Fine-tune ConvNeXt with paired scene/caption augmentation."""
 
 from time import perf_counter
 
@@ -27,13 +27,15 @@ import torchvision
 from torch.nn import functional as F
 
 from counter import CountCache, combine, counter_predictions, fit_counter, inspect_disagreements
+from augment import count_examples, mirror_caption
 from patch_objects import IMAGE_SIDE, PATCH_SIDE, PatchGrounder, PatchView
 from scene_data import ImageFiles, Split, find_root, schema, training_vocabulary
 from slots import FREE_SLOTS, SLOT_STEPS, SlotGrounder, image_encoder
 from vision import SIZE, MAX_OBJECTS
 
-EXP = "006-convnext-tiny-crop-ensemble"
+EXP = "007-finetune-mirrored-counts"
 SEED, SCENES_PER_BATCH, LR = 42, 32, 0.0008
+TAIL_LR = 0.000025
 PATCH_SEED = 137
 MAX_EPOCHS = int(os.environ.get("SCENE_EPOCHS", "42"))
 PATIENCE = 8
@@ -70,8 +72,8 @@ def predict(model, data, swap=False, indices=None):
     return predictions
 
 
-def objective(model, tr, ix):
-    inputs = tr.inputs(ix)
+def objective(model, tr, ix, mirror=False):
+    inputs = tr.inputs(ix, mirror=True) if mirror else tr.inputs(ix)
     (fused, logic, direct), reconstruction = model(*inputs)
     y = tr.y[ix]
     supervised = F.binary_cross_entropy_with_logits(fused, y)
@@ -98,7 +100,12 @@ def objective(model, tr, ix):
 
 
 def fit_member(model, tr, va, rng, name, deadline):
-    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.001)
+    tune_backbone = isinstance(model, SlotGrounder)
+    groups = model.parameters()
+    if tune_backbone:
+        groups = [{"params": [p for key, p in model.named_parameters() if not key.startswith("tail.")]},
+                  {"params": model.tail.parameters(), "lr": TAIL_LR}]
+    opt = torch.optim.AdamW(groups, lr=LR, weight_decay=0.001)
     schedule = torch.optim.lr_scheduler.ReduceLROnPlateau(
         opt, mode="max", factor=0.5, patience=2, threshold=0.0001, threshold_mode="abs"
     )
@@ -110,9 +117,12 @@ def fit_member(model, tr, va, rng, name, deadline):
         tick = perf_counter()
         model.train()
         losses, reconstructions = [], []
+        mirrored_rows = 0
         for ix in tr.batches(SCENES_PER_BATCH, rng):
             opt.zero_grad(set_to_none=True)
-            loss, reconstruction = objective(model, tr, ix)
+            mirror = tune_backbone and rng.random() < 0.5
+            loss, reconstruction = objective(model, tr, ix, mirror)
+            mirrored_rows += len(ix) if mirror else 0
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0, error_if_nonfinite=True)
             opt.step()
@@ -123,7 +133,7 @@ def fit_member(model, tr, va, rng, name, deadline):
         record = dict(epoch=epoch, auc=vm["auc"], log_loss=vm["log_loss"],
                       train_objective=torch.stack(losses).mean().item(),
                       train_reconstruction=torch.stack(reconstructions).mean().item(),
-                      lr=opt.param_groups[0]["lr"], seconds=round(perf_counter() - tick, 2))
+                      mirrored_rows=mirrored_rows, lr=opt.param_groups[0]["lr"], seconds=round(perf_counter() - tick, 2))
         history.append(record)
         print(name, record, flush=True)
         if vm["auc"] > best_auc:
@@ -199,10 +209,13 @@ def main():
     train = pd.read_csv(root / "train.csv")
     val = pd.read_csv(val_file)
     columns = schema(train)
-    vocab = training_vocabulary(train[columns["caption"]])
+    original_rows = len(train)
+    train = count_examples(train, columns)
+    captions = train[columns["caption"]].tolist()
+    vocab = training_vocabulary(captions + [mirror_caption(text) for text in captions])
     types = {name: i + 1 for i, name in enumerate(sorted(train[columns["type"]].unique()))}
     files = ImageFiles(root)
-    encoder = image_encoder(device)
+    encoder, tail = image_encoder(device)
     tr = Split(train, "train", columns, files, vocab, types, device, encoder)
     va = Split(val, "val", columns, files, vocab, types, device, encoder)
     yval = va.y.cpu().numpy()
@@ -210,7 +223,10 @@ def main():
         experiment=EXP,
         code_commit=os.environ.get("EXPERIMENT_COMMIT"),
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
-        architecture="Frozen ConvNeXt-Tiny stages 2/3, object slots and count specialist + independent RGB/silhouette region CNN",
+        architecture="ConvNeXt-Tiny with final three blocks of stage 3 fine-tuned, slots and count specialist + region CNN",
+        tail_learning_rate=TAIL_LR,
+        augmentation=dict(original_train_rows=original_rows, derived_count_rows=len(train) - original_rows,
+                          mirror_probability_slots=0.5),
         fit_split="train",
         selection="Highest validation AUC among slot pipeline, crop CNN, and equal-weight mean of their logits. Prefer slots on exact tie.",
         scenes_per_batch=SCENES_PER_BATCH,
@@ -242,10 +258,10 @@ def main():
         ),
     )
     report["preparation_seconds"] = round(perf_counter() - START, 2)
-    model = SlotGrounder(len(vocab) + 2, len(types) + 1).to(device)
-    best_probs, slot_history = fit_member(model, tr, va, rng, "slots", START + 18 * 60)
+    model = SlotGrounder(len(vocab) + 2, len(types) + 1, tail).to(device)
+    best_probs, slot_history = fit_member(model, tr, va, rng, "slots", START + 25 * 60)
     report.update(slot_history)
-    counter, val_cache, count_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS), START + 21 * 60)
+    counter, val_cache, count_report = fit_counter(model, tr, va, columns, min(24, MAX_EPOCHS), START + 28 * 60)
     specialized = counter_predictions(counter, val_cache, val_cache.rows)
     mix = combine(val_cache, specialized).double().sigmoid().cpu().numpy()
     pure = specialized.double().sigmoid().cpu().numpy()
@@ -267,7 +283,7 @@ def main():
     torch.manual_seed(PATCH_SEED)
     crop_model = PatchGrounder(len(vocab) + 2, len(types) + 1).to(device)
     crop_scores, crop_history = fit_member(crop_model, crop_train, crop_val, np.random.default_rng(PATCH_SEED),
-                                            "crop CNN", START + 40 * 60)
+                                            "crop CNN", START + 42 * 60)
     del crop_train
     crop_probs = crop_scores[:, 0]
     members = {"slots": slot_probs, "mean_logits": blend(slot_probs, crop_probs), "crop": crop_probs}
@@ -307,6 +323,10 @@ def main():
     )
     del crop_val, tr, va
     test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
+    report["submission_input"] = dict(
+        category_column_present=columns["type"] in test,
+        unknown_category_rows=int((~test[columns["type"]].isin(types)).sum()) if columns["type"] in test else len(test),
+    )
     te = Split(test, "test", columns, files, vocab, types, device, encoder)
     pred = ensemble_predict(winner, model, counter, active, crop_model, te, columns)
     kaggle_working = Path("/kaggle/working")

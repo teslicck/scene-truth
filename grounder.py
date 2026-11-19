@@ -76,7 +76,7 @@ class Grounder(nn.Module):
         )
         self.embed = nn.Embedding(vocab_size, 64, padding_idx=0)
         self.text = nn.GRU(64, width // 2, batch_first=True, bidirectional=True)
-        self.type_embed = nn.Embedding(types, 16)
+        self.operation_embed = nn.Embedding(len(OPS), 16)
         self.question = nn.Sequential(nn.Linear(width * 2 + 16, width), nn.LayerNorm(width), nn.GELU())
         self.read = nn.Linear(width, width * 2)
         self.refine = nn.Linear(width * 2, width)
@@ -206,8 +206,6 @@ class Grounder(nn.Module):
         return self.score(objects, self.obj(objects), valid, self.grid(grid), tokens, types, program)
 
     def score(self, objects, features, valid, image_grid, tokens, types, program, existence=None):
-        if self.training:
-            types = types.masked_fill(torch.rand(types.shape, device=types.device) < 0.08, 0)
         words = tokens != 0
         lengths = words.sum(1)
         packed = nn.utils.rnn.pack_padded_sequence(
@@ -221,7 +219,7 @@ class Grounder(nn.Module):
             [
                 (encoded * words[:, :, None]).sum(1) / words.sum(1, keepdim=True),
                 encoded.masked_fill(~words[:, :, None], -1e4).amax(1),
-                self.type_embed(types),
+                self.operation_embed(program[:, 0]),
             ],
             1,
         )

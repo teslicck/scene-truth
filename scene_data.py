@@ -8,8 +8,9 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from semantics import clean, encode, structure
+from augment import mirror_caption
 from slots import cache_features
-from vision import extract
+from vision import GRID, extract
 
 
 def find_root():
@@ -99,14 +100,19 @@ class Split:
         cache_bytes = objs.nbytes + grids.nbytes
         if device.type == "cuda" and cache_bytes < torch.cuda.mem_get_info()[0] * 0.3:
             self.objects, self.grid = self.objects.to(device), self.grid.to(device)
-        self.maps, self.pixels = cache_features(self.paths, encoder, device, name)
-        self.tokens = pad_sequence(
-            [torch.tensor([vocab.get(w, 1) for w in clean(s).split()] or [1]) for s in captions],
-            batch_first=True,
-        ).to(device)
+        self.banks = [cache_features(self.paths, encoder, device, name)]
+        def tokenize(texts):
+            return pad_sequence([torch.tensor([vocab.get(w, 1) for w in clean(s).split()] or [1])
+                                 for s in texts], batch_first=True).to(device)
+        self.tokens = tokenize(captions)
         type_values = frame[columns["type"]] if columns["type"] in frame else [None] * len(frame)
         self.types = torch.tensor([types.get(v, 0) for v in type_values], device=device)
         self.program = torch.tensor([encode(s) for s in captions], device=device)
+        if name == "train":
+            self.banks.append(cache_features(self.paths, encoder, device, name, mirror=True))
+            mirrored = [mirror_caption(text) for text in captions]
+            self.mirror_tokens = tokenize(mirrored)
+            self.mirror_program = torch.tensor([encode(text) for text in mirrored], device=device)
         self.covered = (self.program[:, 0] != 0).cpu().numpy()
         self.y = None
         groups = [[] for _ in self.paths]
@@ -134,22 +140,30 @@ class Split:
             ids = [row for scene in order[start : start + scenes_per_batch] for row in self.groups[scene]]
             yield torch.as_tensor(ids, device=self.scenes.device)
 
-    def inputs(self, indices, swap=False):
+    def inputs(self, indices, swap=False, mirror=False):
         scene = self.scenes[indices]
         if swap:
             scene = self.swapped_scenes[scene]
         unique, lookup = torch.unique(scene, return_inverse=True)
         source = unique.to(self.objects.device)
-        feature_source = unique.to(self.maps.device)
+        shallow, deep, pixels = self.banks[int(mirror)]
+        feature_source = unique.cpu()
+        objects = self.objects[source].to(scene.device)
+        grid = self.grid[source].to(scene.device)
+        if mirror:
+            objects[..., 0] = torch.where(objects[..., 5] > 0, 1 - objects[..., 0], 0)
+            thumbs = objects[..., -128:].reshape(*objects.shape[:2], 2, 8, 8)
+            objects[..., -128:] = thumbs.flip((-1,)).flatten(2)
+            grid = grid.reshape(len(unique), GRID, GRID, -1).flip((2,)).flatten(1, 2)
+            grid[..., 0] = 1 - grid[..., 0]
         return (
-            self.objects[source].to(scene.device),
-            self.grid[source].to(scene.device),
-            self.maps[feature_source].to(scene.device),
-            self.pixels[feature_source].to(scene.device),
+            objects, grid,
+            (shallow[feature_source].to(scene.device), deep[feature_source].to(scene.device)),
+            pixels[feature_source].to(scene.device),
             lookup,
-            self.tokens[indices],
+            (self.mirror_tokens if mirror else self.tokens)[indices],
             self.types[indices],
-            self.program[indices],
+            (self.mirror_program if mirror else self.program)[indices],
         )
 
     def summary(self, columns, include_patterns=False):

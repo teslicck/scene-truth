@@ -5,9 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import numpy as np
 from PIL import Image, ImageDraw
 import torch
 
+from clip_candidates import attribute_prompts
 from semantics import CONCEPTS, encode
 from vision import OBJECT_DIM
 from world_model import WorldModel, best_worlds, pack_scenes
@@ -15,6 +17,38 @@ from world_regions import extract_worlds
 
 
 class WorldTests(unittest.TestCase):
+    def test_clip_candidate_alignment_and_mirror(self):
+        concepts, prompts = attribute_prompts({"red", "blocks", "metallic", "other"})
+        self.assertEqual(concepts, ["red", "cube", "metal"])
+        self.assertEqual(len(set(prompts)), 3)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "crop.png"
+            image = Image.new("RGB", (72, 64), "white")
+            image.save(path)
+            empty = extract_worlds(path, [])
+            ImageDraw.Draw(image).rectangle((14, 17, 45, 40), fill="red")
+            image.save(path)
+            scene = extract_worlds(path, [])
+        dim = 8
+        rng = np.random.default_rng(42)
+        bank = rng.normal(size=(2, len(scene.patches), dim)).astype(np.float16)
+        packed = pack_scenes([empty, scene], "cpu", [bank[:, :0], bank])
+        self.assertTrue((packed[-1][:, 0] == 0).all())
+        torch.testing.assert_close(packed[-1][:, 1:], torch.from_numpy(bank))
+        # Check that the actual adapter sees the orientation chosen by the augmentation.
+        model = WorldModel(4, clip_dim=dim)
+        seen = []
+        hook = model.clip_adapter.register_forward_pre_hook(lambda module, inputs: seen.append(inputs[0]))
+        try:
+            for mirror in (False, True):
+                pred = model(packed, torch.tensor([1]), torch.tensor([encode("a red cube")]),
+                             torch.tensor([[1]]), mirror=mirror)[0]
+                torch.testing.assert_close(seen[-1], packed[-1][int(mirror)].float())
+                pred.sum().backward()
+                self.assertGreater(model.clip_adapter[1].weight.grad.norm().item(), 0)
+        finally:
+            hook.remove()
+
     def test_beam_matches_exhaustive_sum(self):
         energies = torch.tensor([[[0.2, 0.8], [-0.3, 0.4], [1.0, -torch.inf]]], requires_grad=True)
         options = torch.arange(1, 7).reshape(1, 3, 2, 1)

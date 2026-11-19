@@ -12,7 +12,7 @@ from world_centers import block
 from world_regions import PATCH, RENDER
 
 
-def pack_scenes(scenes, device):
+def pack_scenes(scenes, device, clip_cache=None):
     """Index 0 is padding everywhere. Real candidates have batch-wide unique IDs."""
     layouts = [group for scene in scenes for group in scene.groups]
     groups = max(1, max(len(scene.groups) for scene in scenes))
@@ -35,10 +35,19 @@ def pack_scenes(scenes, device):
         patches.extend(scene.patches)
         geometry.extend(scene.descriptors)
         projections.extend(scene.projections)
-    return tuple(
+    packed = tuple(
         torch.as_tensor(np.asarray(value), device=device)
         for value in (patches, geometry, projections, ids, valid, targets)
     )
+    if clip_cache is None:
+        return packed
+    views, _, dim = clip_cache[0].shape
+    padding = np.zeros((views, 1, dim), dtype=np.float16)
+    for scene, bank in zip(scenes, clip_cache, strict=True):
+        if bank.shape != (views, len(scene.patches), dim):
+            raise ValueError("CLIP cache and candidate list have different shapes")
+    bank = np.concatenate([padding, *clip_cache], axis=1)
+    return (*packed, torch.as_tensor(bank, device=device))
 
 
 def best_worlds(scores, options, width):
@@ -62,7 +71,7 @@ def best_worlds(scores, options, width):
 
 
 class WorldModel(ProgramExecutor):
-    def __init__(self, vocab_size, width=8):
+    def __init__(self, vocab_size, width=8, clip_dim=0):
         super().__init__()
         self.width = width
         self.group_sizes = [len(group.split()) for group in GROUPS]
@@ -82,9 +91,12 @@ class WorldModel(ProgramExecutor):
         self.option_score = nn.Sequential(nn.Linear(132, 48), nn.SiLU(), nn.Linear(48, 1))
         self.word = nn.Embedding(vocab_size, 64, padding_idx=0)
         self.fallback = nn.Sequential(nn.Linear(192, 96), nn.SiLU(), nn.Linear(96, 1))
+        self.clip_adapter = (
+            nn.Sequential(nn.LayerNorm(clip_dim), nn.Linear(clip_dim, 128), nn.SiLU()) if clip_dim else None
+        )
 
     def forward(self, packed, lookup, program, tokens, mirror=False):
-        patches, raw, proj, options, valid, targets = packed
+        patches, raw, proj, options, valid, targets = packed[:6]
         pixels = patches.float() / 255
         if mirror:
             pixels = pixels.flip((-1,))
@@ -95,6 +107,8 @@ class WorldModel(ProgramExecutor):
         features = self.fuse(
             torch.cat((self.crop(pixels), self.contour(torch.cat((gray, pixels[:, 3:]), 1)), raw), 1)
         )
+        if self.clip_adapter is not None:
+            features = features + self.clip_adapter(packed[6][int(mirror)].float())
         depth = raw[:, 2] + 0.3 * self.depth(features).squeeze(1).tanh()
         decoded = self.render(features).reshape(-1, 2, RENDER, RENDER).sigmoid()
         decoded = torch.cat((decoded[:, :1], decoded[:, :1] * decoded[:, 1:]), 1)

@@ -1,4 +1,4 @@
-"""Experiment 009: image-only scene hypotheses with weakly supervised symbolic execution."""
+"""Train scene hypotheses with frozen candidate CLIP features (010C) or the original 009 control."""
 
 import os
 from time import perf_counter
@@ -40,7 +40,7 @@ def resolve_paths(frame, columns, files, split):
 
 
 class SceneRows:
-    def __init__(self, frame, paths, columns, center, vocab, device, split):
+    def __init__(self, frame, paths, columns, center, vocab, device, split, clip=None):
         self.device = device
         self.paths = list(dict.fromkeys(paths))
         scene_id = {p: i for i, p in enumerate(self.paths)}
@@ -53,6 +53,7 @@ class SceneRows:
             self.scenes.append(extract_worlds(path, peaks))
             if len(self.scenes) % 500 == 0:
                 print(split, "parsed scenes", len(self.scenes), flush=True)
+        self.clip_cache = clip.cache(self.scenes, split) if clip is not None else None
         self.programs, self.tokens = [], []
         captions = self.frame[columns["caption"]].tolist()
         for texts in [captions, [mirror_caption(t) for t in captions]]:
@@ -91,7 +92,8 @@ class SceneRows:
             ids = order[start : start + batch_size]
             rows = np.concatenate([self.groups[i] for i in ids]).astype(np.int64)
             lookup = np.repeat(np.arange(len(ids)), [len(self.groups[i]) for i in ids])
-            packed = pack_scenes([self.scenes[i] for i in ids], self.device)
+            banks = [self.clip_cache[i] for i in ids] if self.clip_cache is not None else None
+            packed = pack_scenes([self.scenes[i] for i in ids], self.device, banks)
             yield rows, torch.as_tensor(lookup, device=self.device), packed
 
     def summary(self):
@@ -202,6 +204,10 @@ def ranking_errors(y, p):
 
 
 def main():
+    variant = os.getenv("SCENE_EXPERIMENT", "010C").upper()
+    if variant not in {"009", "010C"}:
+        raise ValueError("SCENE_EXPERIMENT must be 010C or 009")
+    experiment = "010c-clip-scene-hypotheses" if variant == "010C" else "009-scene-hypotheses"
     seed = int(os.getenv("SCENE_SEED", "42"))
     epochs = int(os.getenv("SCENE_EPOCHS", "36"))
     center_epochs = int(os.getenv("SCENE_CENTER_EPOCHS", "5"))
@@ -237,7 +243,7 @@ def main():
     texts = train.loc[inside, cols["caption"]].tolist()
     vocab = training_vocabulary(texts + [mirror_caption(t) for t in texts])
     print(
-        "009 scene hypotheses:",
+        experiment,
         device,
         "train images",
         len(unique_paths) - len(holdout),
@@ -245,10 +251,20 @@ def main():
         len(holdout),
         flush=True,
     )
+    clip = None
+    if variant == "010C":
+        from clip_candidates import CandidateCLIP
+        clip_batch = int(os.getenv("SCENE_CLIP_BATCH", "64"))
+        if clip_batch < 1:
+            raise ValueError("SCENE_CLIP_BATCH must be positive")
+        clip = CandidateCLIP(vocab, device, clip_batch)
+        print("Frozen CLIP:", clip.metadata, flush=True)
+    clip_dim = clip.feature_dim if clip is not None else 0
+    clip_info = clip.metadata if clip is not None else None
     center = fit_centers(list(dict.fromkeys(train_paths)), device, center_epochs, rng)
-    tr = SceneRows(train.loc[inside], train_paths, cols, center, vocab, device, "train")
-    dev = SceneRows(train.loc[~inside], dev_paths, cols, center, vocab, device, "development")
-    model = WorldModel(len(vocab) + 2, width).to(device)
+    tr = SceneRows(train.loc[inside], train_paths, cols, center, vocab, device, "train", clip)
+    dev = SceneRows(train.loc[~inside], dev_paths, cols, center, vocab, device, "development", clip)
+    model = WorldModel(len(vocab) + 2, width, clip_dim=clip_dim).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.0008, weight_decay=0.001)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", patience=2, factor=0.5)
     best, best_epoch, best_state, history = -np.inf, 0, None, []
@@ -273,6 +289,9 @@ def main():
             "world_model": {k: v.detach().cpu() for k, v in best_state.items()},
             "center_model": {k: v.detach().cpu() for k, v in center.state_dict().items()},
             "vocabulary": vocab,
+            "experiment": experiment,
+            "clip_dim": clip_dim,
+            "clip": clip_info,
             "beam_width": width,
             "seed": seed,
             "best_epoch": best_epoch,
@@ -286,7 +305,7 @@ def main():
     }
     train_stats, dev_stats = tr.summary(), dev.summary()
     del tr, dev, best_state
-    va = SceneRows(val, val_paths, cols, center, vocab, device, "val")
+    va = SceneRows(val, val_paths, cols, center, vocab, device, "val", clip)
     scores = evaluate(model, va, batch_size)
     val_stats = va.summary()
     yval = va.y.cpu().numpy()
@@ -301,16 +320,18 @@ def main():
     }
     del va
     test = pd.read_csv(root / "test.csv", dtype={"id": "string"})
-    te = SceneRows(test, resolve_paths(test, cols, files, "test"), cols, center, vocab, device, "test")
+    te = SceneRows(test, resolve_paths(test, cols, files, "test"), cols, center, vocab, device, "test", clip)
     result = evaluate(model, te, batch_size)[:, 0]
     kaggle_work = Path("/kaggle/working")
     submission = write_submission(test.id, result, out, kaggle_work if kaggle_work.is_dir() else out)
     elapsed = perf_counter() - START
     report = dict(
-        experiment="009-scene-hypotheses",
+        experiment=experiment,
         run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
         code_commit=os.getenv("EXPERIMENT_COMMIT"),
-        architecture="RGB proposals + learned centers, ranked local layouts and symbolic world mixture",
+        architecture=("RGB proposals + learned centers, ranked local layouts and symbolic world mixture"
+                      + (" + frozen CLIP ViT-B/16 crop and attribute features" if clip is not None else "")),
+        clip=clip_info,
         fit_split="train excluding 8% development scenes",
         seed=seed,
         beam_width=width,
@@ -347,7 +368,7 @@ def main():
         ),
     )
     (out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf8")
-    print("009 validation", validation, "seconds", round(elapsed), "output", out, flush=True)
+    print(experiment, "validation", validation, "seconds", round(elapsed), "output", out, flush=True)
 
 
 if __name__ == "__main__":

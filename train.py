@@ -204,7 +204,10 @@ def ranking_errors(y, p):
 
 
 def main():
-    variant = os.getenv("SCENE_EXPERIMENT", "011").upper()
+    variant = os.getenv("SCENE_EXPERIMENT", "012").upper()
+    if variant == "012":
+        from train_012 import run
+        return run(START)
     if variant == "011":
         from train_011 import run
         return run(START)
@@ -212,7 +215,7 @@ def main():
         from train_008 import main as run_008
         return run_008()
     if variant not in {"009", "010C"}:
-        raise ValueError("SCENE_EXPERIMENT must be 011, 010C, 009 or 008")
+        raise ValueError("SCENE_EXPERIMENT must be 012, 011, 010C, 009 or 008")
     experiment = "010c-clip-scene-hypotheses" if variant == "010C" else "009-scene-hypotheses"
     seed = int(os.getenv("SCENE_SEED", "42"))
     epochs = int(os.getenv("SCENE_EPOCHS", "36"))

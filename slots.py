@@ -18,7 +18,7 @@ FREE_SLOTS = 4
 SLOT_STEPS = 3
 
 
-def image_encoder(device):
+def convnext_features():
     from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
     weights = os.environ.get("SCENE_CONVNEXT_WEIGHTS")
@@ -27,8 +27,13 @@ def image_encoder(device):
         model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
     else:
         model = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1, progress=True)
-    prefix = nn.Sequential(model.features[:4], model.features[4], model.features[5][:-3])
-    return prefix.eval().requires_grad_(False).to(device), model.features[5][-3:].to(device)
+    return model.features
+
+
+def image_encoder(device):
+    features = convnext_features()
+    prefix = nn.Sequential(features[:4], features[4], features[5][:-3])
+    return prefix.eval().requires_grad_(False).to(device), features[5][-3:].to(device)
 
 
 @torch.no_grad()

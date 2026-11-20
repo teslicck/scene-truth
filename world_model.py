@@ -71,7 +71,7 @@ def best_worlds(scores, options, width):
 
 
 class WorldModel(ProgramExecutor):
-    def __init__(self, vocab_size, width=8, clip_dim=0):
+    def __init__(self, vocab_size, width=8, clip_dim=0, roi_dim=0):
         super().__init__()
         self.width = width
         self.group_sizes = [len(group.split()) for group in GROUPS]
@@ -94,6 +94,9 @@ class WorldModel(ProgramExecutor):
         self.clip_adapter = (
             nn.Sequential(nn.LayerNorm(clip_dim), nn.Linear(clip_dim, 128), nn.SiLU()) if clip_dim else None
         )
+        self.roi_adapter = (
+            nn.Sequential(nn.LayerNorm(roi_dim), nn.Linear(roi_dim, 128), nn.SiLU()) if roi_dim else None
+        )
 
     def forward(self, packed, lookup, program, tokens, mirror=False):
         patches, raw, proj, options, valid, targets = packed[:6]
@@ -109,6 +112,8 @@ class WorldModel(ProgramExecutor):
         )
         if self.clip_adapter is not None:
             features = features + self.clip_adapter(packed[6][int(mirror)].float())
+        if self.roi_adapter is not None:
+            features = features + self.roi_adapter(packed[6].float())
         depth = raw[:, 2] + 0.3 * self.depth(features).squeeze(1).tanh()
         decoded = self.render(features).reshape(-1, 2, RENDER, RENDER).sigmoid()
         decoded = torch.cat((decoded[:, :1], decoded[:, :1] * decoded[:, 1:]), 1)

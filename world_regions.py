@@ -1,6 +1,6 @@
 """Image-only candidate instances and mutually exclusive local segmentations for experiment 009."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
@@ -115,6 +115,7 @@ class RegionScene:
     projections: list
     groups: list
     targets: list
+    boxes: list = field(default_factory=list)
 
 
 def extract_worlds(path, centers):
@@ -163,6 +164,7 @@ def extract_worlds(path, centers):
                     alpha = np.asarray(Image.fromarray(canvas).resize((PATCH, PATCH), Image.Resampling.BOX))
                     candidates[key] = len(scene.patches)
                     scene.patches.append(np.dstack((crop, alpha)).transpose(2, 0, 1))
+                    scene.boxes.append((left / w, top / h, (left + bw) / w, (top + bh) / h))
                     scene.descriptors.append(describe(rgb_float, hsv_float, tight, left, top))
                     iy, ix = np.floor((py - sy) * RENDER / side).astype(int), np.floor(
                         (px - sx) * RENDER / side

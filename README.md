@@ -82,4 +82,4 @@ The initial object proposals use colour separation and a background estimate fro
 
 ## Competition history
 
-The [competition notes](COMPETITION.md) document earlier architectures, training runs and their validation results.
+The [experiment reports](results/) record the validation results for runs 001–012.
